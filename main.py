@@ -1757,6 +1757,156 @@ def verify_otp(b: OtpVerifyIn):
 
 
 # ==================================================================
+# التسجيل والدخول بكلمة المرور (طريقة الدخول الافتراضية)
+# ==================================================================
+# قرار المنتج: ربط تليجرام/واتساب خطوة زائدة تمنع الناس من إكمال
+# التسجيل، فالدخول الافتراضي صار برقم الموبايل + كلمة مرور يختارها
+# المستخدم نفسه. نقاط رموز التحقق (واتساب/تليجرام) باقية كما هي
+# لكنها غير مستخدمة من التطبيقات حالياً. كلمة المرور لا تُحفظ
+# صريحة أبداً: PBKDF2-HMAC-SHA256 بملح عشوائي لكل مستخدم،
+# بالصيغة pbkdf2$<salt-hex>$<hash-hex>.
+
+PBKDF2_ITERATIONS = 120_000
+
+_users_pw_ready = False
+
+
+def ensure_users_password_column():
+    """إضافة عمود password_hash لجدول users عند الحاجة
+    (آمن للتكرار، مرة لكل عملية) — بنفس نمط ensure_otp_table."""
+    global _users_pw_ready
+    if _users_pw_ready:
+        return
+    with db() as c, c.cursor() as cur:
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS "
+                    "password_hash text")
+    _users_pw_ready = True
+
+
+@app.on_event("startup")
+def _password_startup():
+    """إضافة العمود عند إقلاع الخادم — دون منع الإقلاع لو القاعدة
+    غير متاحة مؤقتاً (سيُضاف كسولاً عند أول تسجيل/دخول)."""
+    try:
+        ensure_users_password_column()
+    except Exception:
+        pass
+
+
+def _hash_password(password: str) -> str:
+    """تجزئة كلمة المرور بـ PBKDF2 مع ملح عشوائي لكل مستخدم."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", (password or "").encode("utf-8"), salt,
+        PBKDF2_ITERATIONS)
+    return f"pbkdf2${salt.hex()}${dk.hex()}"
+
+
+def _check_password(password: str, stored: Optional[str]) -> bool:
+    """مقارنة آمنة زمنياً بين كلمة مرور مُدخلة وتجزئة محفوظة."""
+    if not stored:
+        return False
+    try:
+        scheme, salt_hex, hash_hex = stored.split("$", 2)
+        if scheme != "pbkdf2":
+            return False
+        salt = bytes.fromhex(salt_hex)
+    except Exception:
+        return False
+    dk = hashlib.pbkdf2_hmac(
+        "sha256", (password or "").encode("utf-8"), salt,
+        PBKDF2_ITERATIONS)
+    return hmac.compare_digest(dk.hex(), hash_hex)
+
+
+# أعمدة ملف المستخدم المرجَّعة للعميل — نفس قائمة verify-otp بالضبط
+_USER_PUBLIC_COLS = ("id,full_name,phone,role,avatar_url,is_active,"
+                     "is_verified,created_at")
+
+
+def _public_user(cur, user_id) -> Optional[dict]:
+    cur.execute(f"SELECT {_USER_PUBLIC_COLS} FROM users WHERE id=%s",
+                (user_id,))
+    return one(cur)
+
+
+class RegisterIn(BaseModel):
+    phone: str
+    password: str
+    name: Optional[str] = None       # الاسم كما يرسله العميل
+    full_name: Optional[str] = None  # اسم بديل مقبول لنفس الحقل
+
+
+class LoginIn(BaseModel):
+    phone: str
+    password: str
+
+
+@app.post("/auth/register")
+def register(b: RegisterIn):
+    """إنشاء حساب جديد برقم الموبايل + كلمة مرور (4 أحرف على الأقل).
+    الرقم المسجَّل قبلاً بكلمة مرور يُرفض — سجّل الدخول بدلاً من
+    ذلك؛ وحساب موجود بلا كلمة مرور (أُنشئ تلقائياً من حجز/طلب)
+    تُضبط له كلمة المرور فيُكمل تسجيله. حساب محظور لا يمكن إعادة
+    تسجيله (403 بنفس رسالة الحظر). الرد بنفس صيغة verify-otp."""
+    phone = normalize_eg_phone(b.phone)
+    password = b.password or ""
+    if len(password) < 4:
+        raise HTTPException(
+            400, "كلمة المرور قصيرة جداً — 4 أحرف على الأقل")
+    _reject_if_banned(phone)  # حساب محظور؟ لا إعادة تسجيل له
+    ensure_users_password_column()
+    name = (b.name or b.full_name or "").strip() or None
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM users WHERE phone = ANY(%s)",
+                    (_phone_forms(phone),))
+        existing = cur.fetchone()
+        if existing and existing.get("password_hash"):
+            raise HTTPException(
+                400, "هذا الرقم مسجل بالفعل — سجل الدخول")
+        if existing:
+            user = _ensure_configured_admin(cur, existing)
+            if name and user["full_name"] != name:
+                cur.execute(
+                    "UPDATE users SET full_name=%s WHERE id=%s",
+                    (name, user["id"]))
+        else:
+            user = get_or_create_user(cur, phone, name)
+        cur.execute("UPDATE users SET password_hash=%s WHERE id=%s",
+                    (_hash_password(password), user["id"]))
+        return {"ok": True,
+                "user": _public_user(cur, user["id"]) or clean(user)}
+
+
+@app.post("/auth/login")
+def login(b: LoginIn):
+    """تسجيل الدخول برقم الموبايل + كلمة المرور. رقم أو كلمة مرور
+    خاطئة → 401 برسالة واحدة (لا نكشف أيَّهما الخطأ). حساب محظور
+    (is_active=false) → 403 بنفس رسالة الحظر. أرقام ADMIN_PHONES
+    تُرقّى إلى admin عند الدخول. الرد بنفس صيغة verify-otp."""
+    phone = normalize_eg_phone(b.phone)
+    ensure_users_password_column()
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM users WHERE phone = ANY(%s)",
+                    (_phone_forms(phone),))
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(
+                401, "رقم الموبايل أو كلمة المرور غير صحيحة")
+        if not user["is_active"]:
+            raise HTTPException(
+                403, "هذا الحساب محظور من استخدام التطبيق — "
+                     "تواصل مع الإدارة")
+        if not _check_password(b.password or "",
+                               user.get("password_hash")):
+            raise HTTPException(
+                401, "رقم الموبايل أو كلمة المرور غير صحيحة")
+        user = _ensure_configured_admin(cur, user)
+        return {"ok": True,
+                "user": _public_user(cur, user["id"]) or clean(user)}
+
+
+# ==================================================================
 # قناة تليجرام المجانية لرموز التحقق (Telegram OTP)
 # ==================================================================
 # بديل مجاني تماماً لواتساب: المستخدم يربط حساب تليجرام برقمه مرة
