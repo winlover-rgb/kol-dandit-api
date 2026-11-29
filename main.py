@@ -89,7 +89,7 @@ from uuid import UUID
 
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -98,6 +98,12 @@ from pydantic import BaseModel, Field
 # ------------------------------------------------------------------
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+# أرقام هواتف مالك التطبيق (بصيغة دولية، مفصولة بفواصل): أي حساب
+# يتحقق برقم منها يحصل على دور admin تلقائياً عند تسجيل الدخول.
+ADMIN_PHONES = {
+    p.strip() for p in os.environ.get("ADMIN_PHONES", "").split(",")
+    if p.strip()
+}
 
 app = FastAPI(title="كل دنديط — Kol Dandit API", version="1.0.0")
 app.add_middleware(
@@ -152,6 +158,94 @@ def require_admin(x_admin_key: Optional[str] = Header(default=None)):
     return True
 
 
+def _phone_forms(phone: str) -> list:
+    """صيغ الرقم المحتملة في القاعدة: كما هو + الصيغة الدولية + المحلية."""
+    forms = {(phone or "").strip()}
+    try:
+        forms.add(normalize_eg_phone(phone))
+    except HTTPException:
+        pass
+    intl = next((f for f in forms if f.startswith("+20")), None)
+    if intl and len(intl) == 13:
+        forms.add("0" + intl[3:])
+    return [f for f in forms if f]
+
+
+def _is_configured_admin_phone(phone: Optional[str]) -> bool:
+    """هل الرقم ضمن ADMIN_PHONES (بأي صيغة مصرية مقبولة)؟"""
+    if not phone or not ADMIN_PHONES:
+        return False
+    forms = set(_phone_forms(phone))
+    for p in ADMIN_PHONES:
+        if forms & set(_phone_forms(p)):
+            return True
+    return False
+
+
+def _ensure_configured_admin(cur, user: Optional[dict]) -> Optional[dict]:
+    """ترقية حسابات أرقام ADMIN_PHONES إلى دور admin تلقائياً."""
+    if user and user.get("role") != "admin" \
+            and _is_configured_admin_phone(user.get("phone")):
+        cur.execute("UPDATE users SET role='admin' WHERE id=%s RETURNING *",
+                    (user["id"],))
+        return cur.fetchone() or user
+    return user
+
+
+def _is_admin_phone(phone: str) -> bool:
+    """الرقم يخص مستخدماً موجوداً بدور admin وحسابه نشط (is_active)؟"""
+    forms = _phone_forms(phone)
+    if not forms:
+        return False
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM users WHERE phone = ANY(%s) "
+            "AND role='admin' AND is_active LIMIT 1", (forms,))
+        return cur.fetchone() is not None
+
+
+async def require_admin_any(
+        request: Request,
+        x_admin_key: Optional[str] = Header(default=None),
+        x_user_phone: Optional[str] = Header(default=None)):
+    """تفويض إدارة موسّع (لعمل مالك التطبيق من الموبايل/الويب):
+    يمرّ الطلب إذا تحقق أيٌّ مما يلي:
+    1) ترويسة X-Admin-Key مطابقة لـ ADMIN_KEY (السلوك الأصلي)، أو
+    2) رقم مسؤول نشط في ترويسة X-User-Phone، أو
+    3) رقم مسؤول نشط في حقل admin_phone داخل جسم الطلب (JSON)، أو
+    4) رقم مسؤول نشط في معامل admin_phone ضمن سلسلة الاستعلام
+       (لطلبات GET التي لا تحمل جسماً).
+    المسؤول هنا: مستخدم موجود في users بدور admin وحسابه is_active."""
+    if ADMIN_KEY and x_admin_key and x_admin_key == ADMIN_KEY:
+        return True
+    phone = (x_user_phone or "").strip()
+    if not phone:
+        try:
+            data = await request.json()
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            phone = str(data.get("admin_phone") or "").strip()
+    if not phone:
+        phone = (request.query_params.get("admin_phone") or "").strip()
+    if phone and _is_admin_phone(phone):
+        return True
+    raise HTTPException(
+        401, "صلاحيات إدارة مطلوبة — مفتاح إدارة صحيح أو حساب مسؤول نشط")
+
+
+def _reject_if_banned(phone: str) -> None:
+    """رقم له حساب موجود ومعطّل (is_active=false) محظور من التحقق:
+    لا تُرسل له رموز ولا تُقبل منه. غير الموجود أصلاً لا يُرفض."""
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT is_active FROM users WHERE phone = ANY(%s)",
+                    (_phone_forms(phone),))
+        banned = any(not r["is_active"] for r in cur.fetchall())
+    if banned:
+        raise HTTPException(
+            403, "هذا الحساب محظور من استخدام التطبيق — تواصل مع الإدارة")
+
+
 def get_or_create_user(cur, phone: str, full_name: Optional[str]) -> dict:
     """bookings/orders تتطلب user_id — ننشئ المواطن تلقائياً بالموبايل."""
     phone = (phone or "").strip()
@@ -163,12 +257,12 @@ def get_or_create_user(cur, phone: str, full_name: Optional[str]) -> dict:
         if full_name and full_name.strip() and user["full_name"] != full_name:
             cur.execute("UPDATE users SET full_name=%s WHERE id=%s",
                         (full_name.strip(), user["id"]))
-        return user
+        return _ensure_configured_admin(cur, user)
     cur.execute(
         "INSERT INTO users (full_name, phone, role) VALUES (%s,%s,'citizen')"
         " RETURNING *",
         ((full_name or "مواطن").strip() or "مواطن", phone))
-    return cur.fetchone()
+    return _ensure_configured_admin(cur, cur.fetchone())
 
 
 # ------------------------------------------------------------------
@@ -487,7 +581,7 @@ def get_provider(pid: str):
         return p
 
 
-@app.post("/admin/providers", dependencies=[Depends(require_admin)])
+@app.post("/admin/providers", dependencies=[Depends(require_admin_any)])
 def create_provider(b: ProviderIn):
     with db() as c, c.cursor() as cur:
         cur.execute(
@@ -538,7 +632,7 @@ def list_services(pid: str):
 
 
 @app.post("/admin/providers/{pid}/services",
-          dependencies=[Depends(require_admin)])
+          dependencies=[Depends(require_admin_any)])
 def create_service(pid: str, b: ServiceIn):
     with db() as c, c.cursor() as cur:
         cur.execute(
@@ -1065,7 +1159,7 @@ def listings_by_phone(phone: str):
         return rows(cur)
 
 
-@app.get("/admin/marketplace", dependencies=[Depends(require_admin)])
+@app.get("/admin/marketplace", dependencies=[Depends(require_admin_any)])
 def admin_listings(status: Optional[str] = "pending", limit: int = 200):
     sql = "SELECT * FROM marketplace_listings"
     args: list[Any] = []
@@ -1080,7 +1174,7 @@ def admin_listings(status: Optional[str] = "pending", limit: int = 200):
 
 
 @app.patch("/admin/marketplace/{lid}/status",
-           dependencies=[Depends(require_admin)])
+           dependencies=[Depends(require_admin_any)])
 def set_listing_status(lid: str, b: StatusIn):
     allowed = {"pending", "active", "sold", "hidden", "rejected"}
     if b.status not in allowed:
@@ -1108,7 +1202,7 @@ def list_announcements(limit: int = 50):
         return rows(cur)
 
 
-@app.post("/admin/announcements", dependencies=[Depends(require_admin)])
+@app.post("/admin/announcements", dependencies=[Depends(require_admin_any)])
 def create_announcement(b: AnnouncementIn):
     with db() as c, c.cursor() as cur:
         cur.execute(
@@ -1333,6 +1427,39 @@ def admin_update_user(uid: str, b: UserAdminIn):
         return r
 
 
+class BanUserIn(BaseModel):
+    phone: str                     # رقم المستهدف (أي صيغة مصرية)
+    banned: bool = True            # true = حظر (is_active=false)
+    admin_phone: Optional[str] = None  # بديل تفويض: رقم مسؤول نشط
+
+
+@app.post("/admin/users/ban", dependencies=[Depends(require_admin_any)])
+def ban_user(b: BanUserIn,
+             x_user_phone: Optional[str] = Header(default=None)):
+    """حظر/فك حظر مستخدم برقم موبايله: is_active = عكس banned.
+    التفويض: مفتاح الإدارة أو رقم مسؤول نشط (ترويسة X-User-Phone
+    أو حقل admin_phone). حظر النفس مرفوض."""
+    target = normalize_eg_phone(b.phone)
+    caller = (x_user_phone or b.admin_phone or "").strip()
+    if caller and b.banned:
+        try:
+            caller = normalize_eg_phone(caller)
+        except HTTPException:
+            pass
+        if caller == target:
+            raise HTTPException(400, "لا يمكنك حظر حسابك أنت")
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE users SET is_active=%s WHERE phone = ANY(%s) "
+            "RETURNING id,full_name,phone,role,avatar_url,is_active,"
+            "is_verified,created_at",
+            (not b.banned, _phone_forms(target)))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "مستخدم غير موجود بهذا الرقم")
+        return {"ok": True, "banned": b.banned, "user": r}
+
+
 @app.get("/users/by-phone/{phone}")
 def user_by_phone(phone: str):
     """ملف المواطن + عناوينه (بدون أي بيانات حساسة)."""
@@ -1528,6 +1655,7 @@ def request_otp(b: OtpRequestIn):
         raise HTTPException(
             503, "إرسال رموز التحقق عبر تليجرام غير مُعدّ على الخادم بعد")
     phone = normalize_eg_phone(b.phone)
+    _reject_if_banned(phone)  # حساب محظور؟ لا رموز له إطلاقاً
     purpose = (b.purpose or "login").strip() or "login"
     ensure_otp_table()
     telegram_chat_id = None
@@ -1587,6 +1715,7 @@ def verify_otp(b: OtpVerifyIn):
     برقمه (ويُعلَّم كمُتحقق منه)، ويرجع ملفه. بلا رموز جلسات —
     بنفس أسلوب باقي الخادم."""
     phone = normalize_eg_phone(b.phone)
+    _reject_if_banned(phone)  # حساب محظور؟ لا تأكيد له ولو الرمز صحيح
     purpose = (b.purpose or "login").strip() or "login"
     code = (b.code or "").strip()
     if not re.fullmatch(r"\d{6}", code):
@@ -1761,8 +1890,10 @@ def telegram_link_start(b: TelegramLinkStartIn):
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
     """يستقبل تحديثات البوت من تليجرام. «/start <token>» برمز ربط
-    صالح يربط الرقم بحساب تليجرام. يرد 200 دائماً حتى لا يعيد
-    تليجرام الإرسال — عدا رفض سر الويب هوك الخاطئ (403)."""
+    صالح يربط الرقم بحساب تليجرام ويرد بتأكيد الربط فقط. البوت صامت
+    في كل ما عدا ذلك (رمز غير صالح أو أي رسالة): لا معالجة ولا رد.
+    يرد 200 دائماً حتى لا يعيد تليجرام الإرسال — عدا رفض سر الويب
+    هوك الخاطئ (403)."""
     if TELEGRAM_WEBHOOK_SECRET:
         if request.headers.get("x-telegram-bot-api-secret-token") \
                 != TELEGRAM_WEBHOOK_SECRET:
@@ -1809,17 +1940,9 @@ async def telegram_webhook(request: Request):
                     chat_id,
                     "تم ربط حسابك في كل دنديط بنجاح ✅ "
                     "من دلوقتي كود التحقق هيوصلك هنا.")
-            else:
-                telegram_send_message(
-                    chat_id,
-                    "لربط حسابك في «كل دنديط»، افتح التطبيق أولاً واضغط "
-                    "رابط ربط تليجرام من شاشة تسجيل الدخول، ثم ارجع هنا "
-                    "واضغط «ابدأ».")
-        else:
-            telegram_send_message(
-                chat_id,
-                "هذا البوت مخصص فقط لإرسال رموز تسجيل الدخول "
-                "لتطبيق «كل دنديط».")
+            # أي شيء آخر — /start برمز غير صالح/منتهٍ أو أي رسالة
+            # عشوائية — يُتجاهل بصمت تام: البوت للإرسال فقط (تأكيد
+            # الربط ورموز التحقق)، حتى لا يلعب به أحد.
     except Exception:
         pass
     return {"ok": True}
