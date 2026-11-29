@@ -1349,6 +1349,475 @@ def user_by_phone(phone: str):
         return u
 
 
+# ==================================================================
+# التحقق برمز واتساب (WhatsApp OTP) — تسجيل الدخول برقم الموبايل
+# ==================================================================
+# الرمز يُولّد على الخادم ويُرسل برسالة واتساب عبر Meta Cloud API،
+# ولا يُحفظ إلا مُجزّأً (SHA-256) في جدول otp_codes — لا يرجع في أي رد.
+# متغيرات البيئة المطلوبة للإرسال (بدونها ترجع النقاط 503):
+#   WHATSAPP_TOKEN          توكن الوصول الدائم من Meta for Developers
+#   WHATSAPP_PHONE_ID       معرّف رقم الإرسال (Phone Number ID)
+#   WHATSAPP_TEMPLATE       اسم قالب المصادقة (افتراضي: kol_dandit_otp)
+#   WHATSAPP_TEMPLATE_LANG  لغة القالب (افتراضي: ar)
+import hashlib
+import hmac
+import re
+import secrets
+import urllib.error
+import urllib.request
+from datetime import timedelta, timezone
+
+WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
+WHATSAPP_PHONE_ID = os.environ.get("WHATSAPP_PHONE_ID", "")
+WHATSAPP_TEMPLATE = os.environ.get("WHATSAPP_TEMPLATE", "kol_dandit_otp")
+WHATSAPP_TEMPLATE_LANG = os.environ.get("WHATSAPP_TEMPLATE_LANG", "ar")
+WHATSAPP_GRAPH_VERSION = os.environ.get("WHATSAPP_GRAPH_VERSION", "v21.0")
+
+OTP_TTL_SECONDS = 300        # صلاحية الرمز: 5 دقائق
+OTP_MAX_ATTEMPTS = 5         # أقصى محاولات إدخال خاطئة لكل رمز
+OTP_RESEND_SECONDS = 60      # أقل فترة بين طلبَي رمز لنفس الرقم
+OTP_DAILY_LIMIT = 5          # أقصى رموز في اليوم لنفس الرقم
+
+_otp_table_ready = False
+
+
+def ensure_otp_table():
+    """إنشاء جدول otp_codes عند الحاجة (آمن للتكرار، مرة لكل عملية)."""
+    global _otp_table_ready
+    if _otp_table_ready:
+        return
+    with db() as c, c.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS otp_codes (
+                id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+                phone text NOT NULL,
+                code_hash text NOT NULL,
+                purpose text NOT NULL DEFAULT 'login',
+                attempts int NOT NULL DEFAULT 0,
+                expires_at timestamptz NOT NULL,
+                consumed boolean NOT NULL DEFAULT false,
+                created_at timestamptz NOT NULL DEFAULT now()
+            )""")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_otp_codes_phone "
+                    "ON otp_codes (phone, created_at DESC)")
+    _otp_table_ready = True
+
+
+@app.on_event("startup")
+def _otp_startup():
+    """إنشاء الجدول عند إقلاع الخادم — دون منع الإقلاع لو القاعدة
+    غير متاحة مؤقتاً (سيُنشأ كسولاً عند أول طلب رمز)."""
+    try:
+        ensure_otp_table()
+    except Exception:
+        pass
+
+
+def normalize_eg_phone(raw: str) -> str:
+    """تطبيع رقم موبايل مصري إلى الصورة الدولية +20.
+    يقبل: 01xxxxxxxxx أو 201xxxxxxxxx أو +201xxxxxxxxx أو 00201xxxxxxxxx."""
+    p = re.sub(r"[\s\-()]", "", (raw or "").strip())
+    if p.startswith("0020"):
+        p = "+" + p[2:]
+    elif p.startswith("+"):
+        pass
+    elif p.startswith("20") and len(p) == 12:
+        p = "+" + p
+    elif p.startswith("0"):
+        p = "+20" + p[1:]
+    elif len(p) == 10 and p.startswith("1"):
+        p = "+20" + p
+    if not re.fullmatch(r"\+201[0125]\d{8}", p):
+        raise HTTPException(
+            422, "رقم موبايل مصري غير صحيح — اكتبه بصورة 01xxxxxxxxx")
+    return p
+
+
+def _otp_hash(phone: str, code: str) -> str:
+    """تجزئة الرمز مربوطة بالرقم — لا يُحفظ الرمز نفسه أبداً."""
+    return hashlib.sha256(f"{phone}:{code}".encode("utf-8")).hexdigest()
+
+
+def send_whatsapp_otp(phone_international: str, code: str) -> None:
+    """إرسال الرمز عبر Meta WhatsApp Cloud API بقالب مصادقة:
+    الرمز يمرَّر كمعامل نص الرسالة وكمعامل زر نسخ الرمز معاً،
+    كما تتطلب قوالب المصادقة (Authentication Templates)."""
+    if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
+        raise HTTPException(
+            503, "إرسال رموز التحقق عبر واتساب غير مُعدّ على الخادم بعد")
+    url = (f"https://graph.facebook.com/{WHATSAPP_GRAPH_VERSION}/"
+           f"{WHATSAPP_PHONE_ID}/messages")
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": phone_international.lstrip("+"),
+        "type": "template",
+        "template": {
+            "name": WHATSAPP_TEMPLATE,
+            "language": {"code": WHATSAPP_TEMPLATE_LANG},
+            "components": [
+                {"type": "body",
+                 "parameters": [{"type": "text", "text": code}]},
+                {"type": "button", "sub_type": "url", "index": "0",
+                 "parameters": [{"type": "text", "text": code}]},
+            ],
+        },
+    }
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), method="POST",
+        headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise HTTPException(
+            502, f"فشل إرسال رمز التحقق عبر واتساب: {detail}")
+    except Exception:
+        raise HTTPException(
+            502, "فشل الاتصال بخدمة واتساب — حاول مرة أخرى")
+
+
+class OtpRequestIn(BaseModel):
+    phone: str
+    purpose: str = "login"
+    # قناة الإرسال: whatsapp | telegram — بدون تحديد: واتساب إن كان
+    # مُعدّاً، وإلا تليجرام إن كان مُعدّاً
+    channel: Optional[str] = None
+
+
+class OtpVerifyIn(BaseModel):
+    phone: str
+    code: str
+    full_name: Optional[str] = None
+    purpose: str = "login"
+
+
+@app.post("/auth/request-otp")
+def request_otp(b: OtpRequestIn):
+    """طلب رمز تحقق من 6 أرقام يُرسل إلى الرقم عبر القناة المطلوبة:
+    واتساب (channel="whatsapp") أو تليجرام (channel="telegram").
+    بدون تحديد قناة: واتساب إن كان مُعدّاً، وإلا تليجرام إن كان مُعدّاً.
+    حدود الإرسال: مرة كل 60 ثانية، وبحد أقصى 5 رموز في اليوم للرقم —
+    وتسري على الرقم عبر كل القنوات معاً. الرد لا يحتوي الرمز أبداً —
+    الرمز يصل في رسالة القناة المختارة فقط."""
+    channel = (b.channel or "").strip().lower() or None
+    if channel is not None and channel not in ("whatsapp", "telegram"):
+        raise HTTPException(
+            422, "قناة إرسال غير صالحة — اختر whatsapp أو telegram")
+    if channel is None:
+        if WHATSAPP_TOKEN and WHATSAPP_PHONE_ID:
+            channel = "whatsapp"
+        elif TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_USERNAME:
+            channel = "telegram"
+    if channel is None:
+        raise HTTPException(
+            503, "إرسال رموز التحقق غير مُعدّ على الخادم بعد")
+    if channel == "whatsapp" and not (WHATSAPP_TOKEN and WHATSAPP_PHONE_ID):
+        raise HTTPException(
+            503, "إرسال رموز التحقق عبر واتساب غير مُعدّ على الخادم بعد")
+    if channel == "telegram" and not (TELEGRAM_BOT_TOKEN
+                                      and TELEGRAM_BOT_USERNAME):
+        raise HTTPException(
+            503, "إرسال رموز التحقق عبر تليجرام غير مُعدّ على الخادم بعد")
+    phone = normalize_eg_phone(b.phone)
+    purpose = (b.purpose or "login").strip() or "login"
+    ensure_otp_table()
+    telegram_chat_id = None
+    if channel == "telegram":
+        # تليجرام يتطلب ربط الحساب بالرقم أولاً — بدونه نرجع رابط الربط
+        ensure_telegram_tables()
+        with db() as c, c.cursor() as cur:
+            cur.execute("SELECT chat_id FROM telegram_links WHERE phone=%s",
+                        (phone,))
+            link = cur.fetchone()
+            if not link:
+                token = _create_link_token(cur, phone)
+                return JSONResponse(status_code=400, content={
+                    "ok": False,
+                    "detail": "رقمك غير مربوط بتليجرام بعد — افتح رابط "
+                              "الربط واضغط «ابدأ» في تليجرام، ثم اطلب "
+                              "الرمز مرة أخرى",
+                    "needs_telegram_link": True,
+                    "deep_link": _telegram_deep_link(token),
+                    "expires_in": TELEGRAM_LINK_TTL_SECONDS,
+                })
+            telegram_chat_id = link["chat_id"]
+    now = datetime.now(timezone.utc)
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT created_at FROM otp_codes WHERE phone=%s "
+                    "ORDER BY created_at DESC LIMIT 1", (phone,))
+        last = cur.fetchone()
+        if last and (now - last["created_at"]).total_seconds() \
+                < OTP_RESEND_SECONDS:
+            raise HTTPException(429, "انتظر دقيقة قبل طلب رمز جديد")
+        cur.execute("SELECT count(*) AS n FROM otp_codes WHERE phone=%s "
+                    "AND created_at >= date_trunc('day', now())", (phone,))
+        if (cur.fetchone() or {}).get("n", 0) >= OTP_DAILY_LIMIT:
+            raise HTTPException(
+                429, "وصلت للحد اليومي لطلبات الرموز — حاول غداً")
+        # إبطال أي رموز سابقة غير مستخدمة لنفس الرقم والغرض
+        cur.execute("UPDATE otp_codes SET consumed=true WHERE phone=%s "
+                    "AND purpose=%s AND NOT consumed", (phone, purpose))
+        code = f"{secrets.randbelow(1000000):06d}"
+        cur.execute(
+            "INSERT INTO otp_codes (phone, code_hash, purpose, expires_at) "
+            "VALUES (%s,%s,%s,%s)",
+            (phone, _otp_hash(phone, code), purpose,
+             now + timedelta(seconds=OTP_TTL_SECONDS)))
+    # الإرسال بعد حفظ الرمز وتثبيته في القاعدة
+    if channel == "telegram":
+        send_telegram_otp(telegram_chat_id, code)
+        return {"ok": True, "expires_in": OTP_TTL_SECONDS,
+                "channel": "telegram"}
+    send_whatsapp_otp(phone, code)
+    return {"ok": True, "expires_in": OTP_TTL_SECONDS}
+
+
+@app.post("/auth/verify-otp")
+def verify_otp(b: OtpVerifyIn):
+    """تأكيد الرمز: عند النجاح يُستهلك الرمز ويُنشأ/يُجلب المواطن
+    برقمه (ويُعلَّم كمُتحقق منه)، ويرجع ملفه. بلا رموز جلسات —
+    بنفس أسلوب باقي الخادم."""
+    phone = normalize_eg_phone(b.phone)
+    purpose = (b.purpose or "login").strip() or "login"
+    code = (b.code or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        raise HTTPException(400, "اكتب رمز التحقق المكوّن من 6 أرقام")
+    ensure_otp_table()
+    now = datetime.now(timezone.utc)
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT * FROM otp_codes WHERE phone=%s AND purpose=%s "
+            "AND NOT consumed ORDER BY created_at DESC LIMIT 1",
+            (phone, purpose))
+        rec = cur.fetchone()
+        if not rec:
+            raise HTTPException(
+                400, "لا يوجد رمز تحقق صالح لهذا الرقم — اطلب رمزاً جديداً")
+        if rec["expires_at"] < now:
+            raise HTTPException(
+                400, "انتهت صلاحية رمز التحقق — اطلب رمزاً جديداً")
+        if rec["attempts"] >= OTP_MAX_ATTEMPTS:
+            raise HTTPException(
+                400, "تم تجاوز عدد المحاولات المسموح — اطلب رمزاً جديداً")
+        if not hmac.compare_digest(rec["code_hash"],
+                                   _otp_hash(phone, code)):
+            # نثبّت المحاولة فوراً حتى لا يلغيها التراجع عند رفع الخطأ
+            cur.execute("UPDATE otp_codes SET attempts=attempts+1 "
+                        "WHERE id=%s", (rec["id"],))
+            c.commit()
+            left = OTP_MAX_ATTEMPTS - rec["attempts"] - 1
+            raise HTTPException(
+                400, f"رمز التحقق غير صحيح — تبقّى {max(left, 0)} محاولات")
+        cur.execute("UPDATE otp_codes SET consumed=true WHERE id=%s",
+                    (rec["id"],))
+        user = get_or_create_user(cur, phone, b.full_name)
+        cur.execute(
+            "UPDATE users SET is_verified=true WHERE id=%s "
+            "RETURNING id,full_name,phone,role,avatar_url,is_active,"
+            "is_verified,created_at", (user["id"],))
+        return {"ok": True, "user": one(cur) or clean(user)}
+
+
+# ==================================================================
+# قناة تليجرام المجانية لرموز التحقق (Telegram OTP)
+# ==================================================================
+# بديل مجاني تماماً لواتساب: المستخدم يربط حساب تليجرام برقمه مرة
+# واحدة من رابط عميق داخل التطبيق (يضغط «ابدأ» في البوت)، وبعدها
+# تصله رموز التحقق من البوت. الرموز نفسها وحدودها وجدولها مشتركة
+# مع قناة واتساب (otp_codes) — القناة تغيّر وسيلة الإرسال فقط.
+# متغيرات البيئة المطلوبة (بدونها ترجع نقاط تليجرام 503):
+#   TELEGRAM_BOT_TOKEN      توكن البوت من BotFather
+#   TELEGRAM_BOT_USERNAME   اسم مستخدم البوت (دون @)
+#   TELEGRAM_WEBHOOK_SECRET سر اختياري: إن ضُبط، يتحقق الويب هوك من
+#                           ترويسة X-Telegram-Bot-Api-Secret-Token
+# تسجيل الويب هوك عند تليجرام (مرة واحدة):
+#   https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook
+#     ?url=https://<API-DOMAIN>/telegram/webhook
+#     &secret_token=<TELEGRAM_WEBHOOK_SECRET>
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_BOT_USERNAME = os.environ.get(
+    "TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
+TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
+
+TELEGRAM_LINK_TTL_SECONDS = 600  # صلاحية رابط الربط: 10 دقائق
+
+_telegram_tables_ready = False
+
+
+def ensure_telegram_tables():
+    """إنشاء جدولي ربط تليجرام عند الحاجة (آمن للتكرار، مرة لكل عملية)."""
+    global _telegram_tables_ready
+    if _telegram_tables_ready:
+        return
+    with db() as c, c.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_links (
+                phone text PRIMARY KEY,
+                chat_id bigint NOT NULL,
+                username text,
+                linked_at timestamptz NOT NULL DEFAULT now()
+            )""")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS telegram_link_tokens (
+                token text PRIMARY KEY,
+                phone text NOT NULL,
+                expires_at timestamptz NOT NULL,
+                used boolean NOT NULL DEFAULT false,
+                created_at timestamptz NOT NULL DEFAULT now()
+            )""")
+    _telegram_tables_ready = True
+
+
+@app.on_event("startup")
+def _telegram_startup():
+    """إنشاء جدولي تليجرام عند الإقلاع — دون منع الإقلاع لو القاعدة
+    غير متاحة مؤقتاً (سيُنشآن كسولاً عند أول استخدام)."""
+    try:
+        ensure_telegram_tables()
+    except Exception:
+        pass
+
+
+def _telegram_deep_link(token: str) -> str:
+    return f"https://t.me/{TELEGRAM_BOT_USERNAME}?start={token}"
+
+
+def _create_link_token(cur, phone: str) -> str:
+    """رمز ربط جديد للرقم: يُبطل أي رموز سابقة غير مستخدمة له،
+    وصلاحيته 10 دقائق. الرمز آمن للروابط وصالِح كمعامل start."""
+    cur.execute("UPDATE telegram_link_tokens SET used=true "
+                "WHERE phone=%s AND NOT used", (phone,))
+    token = secrets.token_urlsafe(12)  # 16 حرفاً تقريباً
+    cur.execute(
+        "INSERT INTO telegram_link_tokens (token, phone, expires_at) "
+        "VALUES (%s,%s,%s)",
+        (token, phone,
+         datetime.now(timezone.utc)
+         + timedelta(seconds=TELEGRAM_LINK_TTL_SECONDS)))
+    return token
+
+
+def telegram_send_message(chat_id, text: str) -> None:
+    """إرسال رسالة عبر Telegram Bot API (stdlib فقط، دون تبعيات)."""
+    if not TELEGRAM_BOT_TOKEN:
+        raise HTTPException(
+            503, "إرسال رسائل تليجرام غير مُعدّ على الخادم بعد")
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8"),
+        method="POST", headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise HTTPException(502, f"فشل إرسال رسالة تليجرام: {detail}")
+    except Exception:
+        raise HTTPException(
+            502, "فشل الاتصال بخدمة تليجرام — حاول مرة أخرى")
+
+
+def send_telegram_otp(chat_id, code: str) -> None:
+    """إرسال رمز التحقق برسالة تليجرام نصية بسيطة إلى الحساب المرتبط."""
+    telegram_send_message(
+        chat_id,
+        f"كود التحقق الخاص بك في كل دنديط هو: {code}\n"
+        "صالح لمدة 5 دقائق. لا تشاركه مع أي شخص.")
+
+
+class TelegramLinkStartIn(BaseModel):
+    phone: str
+
+
+@app.post("/auth/telegram/link-start")
+def telegram_link_start(b: TelegramLinkStartIn):
+    """بدء ربط تليجرام: يرجع رابطاً عميقاً (deep link) يفتحه المستخدم
+    في تليجرام ويضغط «ابدأ»، فيربط الويب هوك حسابه برقمه.
+    الرابط صالح 10 دقائق ولمرة واحدة."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_BOT_USERNAME:
+        raise HTTPException(
+            503, "ربط تليجرام غير مُعدّ على الخادم بعد")
+    phone = normalize_eg_phone(b.phone)
+    ensure_telegram_tables()
+    with db() as c, c.cursor() as cur:
+        token = _create_link_token(cur, phone)
+    return {"ok": True, "deep_link": _telegram_deep_link(token),
+            "expires_in": TELEGRAM_LINK_TTL_SECONDS}
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    """يستقبل تحديثات البوت من تليجرام. «/start <token>» برمز ربط
+    صالح يربط الرقم بحساب تليجرام. يرد 200 دائماً حتى لا يعيد
+    تليجرام الإرسال — عدا رفض سر الويب هوك الخاطئ (403)."""
+    if TELEGRAM_WEBHOOK_SECRET:
+        if request.headers.get("x-telegram-bot-api-secret-token") \
+                != TELEGRAM_WEBHOOK_SECRET:
+            raise HTTPException(403, "سر ويب هوك تليجرام غير صحيح")
+    try:
+        update = await request.json()
+    except Exception:
+        return {"ok": True}
+    try:
+        msg = (update or {}).get("message") or {}
+        text = (msg.get("text") or "").strip()
+        chat_id = (msg.get("chat") or {}).get("id")
+        if chat_id is None or not text:
+            return {"ok": True}
+        username = (msg.get("from") or {}).get("username")
+        if text.startswith("/start"):
+            parts = text.split(maxsplit=1)
+            token = parts[1].strip() if len(parts) > 1 else ""
+            linked = False
+            if token:
+                ensure_telegram_tables()
+                with db() as c, c.cursor() as cur:
+                    cur.execute(
+                        "SELECT phone FROM telegram_link_tokens "
+                        "WHERE token=%s AND NOT used AND expires_at>now()",
+                        (token,))
+                    rec = cur.fetchone()
+                    if rec:
+                        cur.execute(
+                            "INSERT INTO telegram_links "
+                            "(phone, chat_id, username, linked_at) "
+                            "VALUES (%s,%s,%s,now()) "
+                            "ON CONFLICT (phone) DO UPDATE SET "
+                            "chat_id=EXCLUDED.chat_id, "
+                            "username=EXCLUDED.username, "
+                            "linked_at=now()",
+                            (rec["phone"], chat_id, username))
+                        cur.execute(
+                            "UPDATE telegram_link_tokens SET used=true "
+                            "WHERE token=%s", (token,))
+                        linked = True
+            if linked:
+                telegram_send_message(
+                    chat_id,
+                    "تم ربط حسابك في كل دنديط بنجاح ✅ "
+                    "من دلوقتي كود التحقق هيوصلك هنا.")
+            else:
+                telegram_send_message(
+                    chat_id,
+                    "لربط حسابك في «كل دنديط»، افتح التطبيق أولاً واضغط "
+                    "رابط ربط تليجرام من شاشة تسجيل الدخول، ثم ارجع هنا "
+                    "واضغط «ابدأ».")
+        else:
+            telegram_send_message(
+                chat_id,
+                "هذا البوت مخصص فقط لإرسال رموز تسجيل الدخول "
+                "لتطبيق «كل دنديط».")
+    except Exception:
+        pass
+    return {"ok": True}
+
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0",
