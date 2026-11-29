@@ -1,0 +1,1355 @@
+# -*- coding: utf-8 -*-
+"""
+=====================================================================
+ خادم API تطبيق «كل دنديط» — Kol Dandit API Server
+ FastAPI + psycopg + Neon PostgreSQL
+=====================================================================
+ ليه الخادم ده موجود؟
+   تطبيق الأندرويد وبرنامج إدارة الويندوز لا يتصلان بقاعدة Neon
+   مباشرة أبداً. هذا الخادم هو الوسيط الوحيد: هو فقط من يعرف
+   رابط القاعدة (DATABASE_URL)، وكلمة السر لا تُحفظ في التطبيق
+   ولا في برنامج الإدارة، ولا في هذا الملف.
+
+---------------------------------------------------------------------
+ 1) التشغيل المحلي (على جهازك)
+---------------------------------------------------------------------
+   pip install fastapi uvicorn "psycopg[binary]"
+
+   # ويندوز (PowerShell):
+   $env:DATABASE_URL="postgresql://USER:PASSWORD@HOST/DB?sslmode=require"
+   $env:ADMIN_KEY="اختر-مفتاح-سري-طويل"
+   uvicorn kol-dandit-api-server:app --host 0.0.0.0 --port 8000 --reload
+   # ملحوظة: اسم الملف فيه شرطات، فالأسهل إعادة تسميته main.py
+   # ثم:  uvicorn main:app --host 0.0.0.0 --port 8000
+
+   # لينكس / ماك:
+   export DATABASE_URL="postgresql://USER:PASSWORD@HOST/DB?sslmode=require"
+   export ADMIN_KEY="اختر-مفتاح-سري-طويل"
+   uvicorn main:app --host 0.0.0.0 --port 8000
+
+   جرّب:  http://localhost:8000/        (فحص الصحة)
+          http://localhost:8000/docs    (توثيق Swagger تفاعلي)
+
+   DATABASE_URL انسخه من لوحة Neon (Connection String الـ pooled).
+   لا تكتب الرابط ولا كلمة السر داخل الكود أبداً — متغيرات بيئة فقط.
+
+---------------------------------------------------------------------
+ 2) النشر على Render (مجاني للتجربة)
+---------------------------------------------------------------------
+   1. ارفع هذا الملف باسم main.py + ملف requirements.txt فيه:
+        fastapi
+        uvicorn
+        psycopg[binary]
+      إلى مستودع GitHub خاص.
+   2. Render > New > Web Service > اختر المستودع.
+   3. Build Command:  pip install -r requirements.txt
+      Start Command:  uvicorn main:app --host 0.0.0.0 --port $PORT
+   4. Environment: أضف DATABASE_URL (من Neon) و ADMIN_KEY (سرّي).
+   5. Deploy — هتاخد رابط زي https://kol-dandit-api.onrender.com
+
+---------------------------------------------------------------------
+ 3) النشر على Railway
+---------------------------------------------------------------------
+   1. Railway > New Project > Deploy from GitHub (نفس المستودع).
+   2. Variables: أضف DATABASE_URL و ADMIN_KEY.
+   3. Start Command: uvicorn main:app --host 0.0.0.0 --port $PORT
+   4. Settings > Networking > Generate Domain — هتاخد رابط عام.
+
+---------------------------------------------------------------------
+ 4) ربط التطبيق وبرنامج الإدارة بالخادم
+---------------------------------------------------------------------
+   عرّف ثابتاً واحداً في التطبيق (Android) وبرنامج الويندوز:
+        API_BASE_URL = "https://kol-dandit-api.onrender.com"
+   وكل الطلبات تكون:  API_BASE_URL + "/providers"  إلخ.
+   أثناء التجربة المحلية على نفس الشبكة:
+        API_BASE_URL = "http://192.168.1.X:8000"   (IP جهازك المحلي)
+   والمحاكي (Emulator) يستخدم: http://10.0.2.2:8000
+
+   عمليات الإدارة فقط (إضافة/تعديل/حذف، تغيير الحالات، الإحصائيات)
+   تحتاج ترويسة:   X-Admin-Key: <قيمة ADMIN_KEY>
+   بدونها ترجع 401. الطلبات العامة (الدليل، الحجز، الطلب) لا تحتاجها.
+
+=====================================================================
+ الجداول والأعمدة مطابقة تماماً لملف السكيما:
+ qaryaty-neon-schema.sql (app_settings, users, categories, providers,
+ provider_services, provider_hours, provider_availability, bookings,
+ products, orders, order_items, market_prices, farm_equipment,
+ equipment_bookings, marketplace_listings, announcements,
+ emergency_contacts, sos_alerts, reviews, v_admin_stats)
+=====================================================================
+"""
+
+import os
+import json
+from contextlib import contextmanager
+from datetime import date, time, datetime
+from decimal import Decimal
+from typing import Any, Optional
+from uuid import UUID
+
+import psycopg
+from psycopg.rows import dict_row
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+# ------------------------------------------------------------------
+# الإعدادات — من متغيرات البيئة فقط، لا أسرار في الكود
+# ------------------------------------------------------------------
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+
+app = FastAPI(title="كل دنديط — Kol Dandit API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@contextmanager
+def db():
+    if not DATABASE_URL:
+        raise HTTPException(500, "DATABASE_URL غير مضبوط على الخادم")
+    conn = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clean(row: Optional[dict]) -> Optional[dict]:
+    """تحويل UUID و Decimal والتاريخ لقيم JSON آمنة."""
+    if row is None:
+        return None
+    out = {}
+    for k, v in row.items():
+        if isinstance(v, (UUID, Decimal)):
+            out[k] = str(v) if isinstance(v, UUID) else float(v)
+        elif isinstance(v, (datetime, date, time)):
+            out[k] = v.isoformat()
+        else:
+            out[k] = v
+    return out
+
+
+def rows(cur) -> list:
+    return [clean(r) for r in cur.fetchall()]
+
+
+def one(cur) -> Optional[dict]:
+    return clean(cur.fetchone())
+
+
+def require_admin(x_admin_key: Optional[str] = Header(default=None)):
+    if not ADMIN_KEY:
+        raise HTTPException(503, "ADMIN_KEY غير مضبوط على الخادم")
+    if x_admin_key != ADMIN_KEY:
+        raise HTTPException(401, "مفتاح إدارة غير صحيح")
+    return True
+
+
+def get_or_create_user(cur, phone: str, full_name: Optional[str]) -> dict:
+    """bookings/orders تتطلب user_id — ننشئ المواطن تلقائياً بالموبايل."""
+    phone = (phone or "").strip()
+    if not phone:
+        raise HTTPException(422, "رقم الموبايل مطلوب")
+    cur.execute("SELECT * FROM users WHERE phone=%s", (phone,))
+    user = cur.fetchone()
+    if user:
+        if full_name and full_name.strip() and user["full_name"] != full_name:
+            cur.execute("UPDATE users SET full_name=%s WHERE id=%s",
+                        (full_name.strip(), user["id"]))
+        return user
+    cur.execute(
+        "INSERT INTO users (full_name, phone, role) VALUES (%s,%s,'citizen')"
+        " RETURNING *",
+        ((full_name or "مواطن").strip() or "مواطن", phone))
+    return cur.fetchone()
+
+
+# ------------------------------------------------------------------
+# نماذج الإدخال (Pydantic)
+# ------------------------------------------------------------------
+class SettingsIn(BaseModel):
+    values: dict[str, Optional[str]]  # {"app_name": "كل دنديط", ...}
+
+class CategoryIn(BaseModel):
+    name_ar: str
+    slug: str
+    icon: Optional[str] = None
+    parent_id: Optional[str] = None
+    sort_order: int = 0
+    is_active: bool = True
+
+class ProviderIn(BaseModel):
+    owner_user_id: Optional[str] = None
+    category_id: Optional[str] = None
+    type: str  # shop|craftsman|doctor|pharmacy|restaurant|grocery|service|farm|other
+    name: str
+    description: Optional[str] = None
+    phone: Optional[str] = None
+    whatsapp: Optional[str] = None
+    address_text: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    image_url: Optional[str] = None
+    is_verified: bool = False
+    is_featured: bool = False
+    is_open_now: bool = True
+    is_active: bool = True
+
+class ServiceIn(BaseModel):
+    name: str
+    description: Optional[str] = None
+    price_from: Optional[float] = None
+    price_to: Optional[float] = None
+    duration_min: Optional[int] = None
+    is_active: bool = True
+
+class HoursIn(BaseModel):
+    day_of_week: int = Field(ge=0, le=6)  # 0=الأحد
+    open_time: Optional[str] = None
+    close_time: Optional[str] = None
+    is_closed: bool = False
+
+class AvailabilityIn(BaseModel):
+    work_date: date
+    start_time: str
+    end_time: str
+    is_booked: bool = False
+
+class BookingIn(BaseModel):
+    phone: str
+    full_name: Optional[str] = None
+    provider_id: str
+    service_id: Optional[str] = None
+    scheduled_date: date
+    scheduled_time: Optional[str] = None
+    problem_desc: Optional[str] = None
+    image_url: Optional[str] = None
+
+class StatusIn(BaseModel):
+    status: str
+    price_agreed: Optional[float] = None
+    admin_note: Optional[str] = None
+
+class ProductIn(BaseModel):
+    provider_id: str
+    name: str
+    description: Optional[str] = None
+    price: float
+    old_price: Optional[float] = None
+    unit: str = "قطعة"
+    image_url: Optional[str] = None
+    stock: Optional[int] = None
+    is_active: bool = True
+    sort_order: int = 0
+
+class OrderItemIn(BaseModel):
+    product_id: str
+    quantity: float = 1
+
+class OrderIn(BaseModel):
+    phone: str
+    full_name: Optional[str] = None
+    provider_id: str
+    items: list[OrderItemIn]
+    delivery_fee: float = 0
+    discount: float = 0
+    payment_method: str = "cash"  # cash|vodafone_cash|card|wallet
+    notes: Optional[str] = None
+    address_text: Optional[str] = None
+
+class MarketPriceIn(BaseModel):
+    item_name: str
+    category: Optional[str] = None
+    price: float
+    unit: str = "كيلو"
+    price_date: Optional[date] = None
+    source_note: Optional[str] = None
+
+class EquipmentIn(BaseModel):
+    owner_phone: Optional[str] = None
+    owner_name: Optional[str] = None
+    name: str
+    description: Optional[str] = None
+    price_per_day: Optional[float] = None
+    price_per_hour: Optional[float] = None
+    phone: Optional[str] = None
+    image_url: Optional[str] = None
+    is_available: bool = True
+    is_active: bool = True
+
+class EquipmentBookingIn(BaseModel):
+    phone: str
+    full_name: Optional[str] = None
+    equipment_id: str
+    book_date: date
+    hours: Optional[float] = None
+    notes: Optional[str] = None
+
+class ListingIn(BaseModel):
+    phone: str
+    full_name: Optional[str] = None
+    category_id: Optional[str] = None
+    title: str
+    description: Optional[str] = None
+    price: Optional[float] = None
+    image_url: Optional[str] = None
+    listing_phone: Optional[str] = None
+
+class AnnouncementIn(BaseModel):
+    type: str = "general"  # general|outage|health|event|lost_found|job|urgent
+    title: str
+    body: Optional[str] = None
+    image_url: Optional[str] = None
+    is_pinned: bool = False
+    starts_at: Optional[datetime] = None
+    ends_at: Optional[datetime] = None
+    is_active: bool = True
+
+class EmergencyContactIn(BaseModel):
+    name: str
+    phone: str
+    sort_order: int = 0
+    is_active: bool = True
+
+class SosIn(BaseModel):
+    phone: str
+    full_name: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    message: Optional[str] = None
+
+class ReviewIn(BaseModel):
+    phone: str
+    full_name: Optional[str] = None
+    provider_id: str
+    booking_id: Optional[str] = None
+    rating: int = Field(ge=1, le=5)
+    comment: Optional[str] = None
+
+
+# ==================================================================
+# الصحة + إعدادات التطبيق (app_settings)
+# ==================================================================
+@app.get("/")
+def health():
+    return {"ok": True, "app": "kol-dandit", "docs": "/docs"}
+
+
+@app.get("/health/db")
+def health_db():
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT 1 AS ok")
+        return {"db": "ok", "row": one(cur)}
+
+
+@app.get("/settings")
+def get_settings():
+    """كل الإعدادات كقاموس: app_name, village_name, logo_url..."""
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT key, value FROM app_settings ORDER BY key")
+        return {r["key"]: r["value"] for r in cur.fetchall()}
+
+
+@app.get("/settings/{key}")
+def get_setting(key: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM app_settings WHERE key=%s", (key,))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "إعداد غير موجود")
+        return r
+
+
+@app.put("/admin/settings", dependencies=[Depends(require_admin)])
+def set_settings(body: SettingsIn):
+    with db() as c, c.cursor() as cur:
+        for k, v in body.values.items():
+            cur.execute(
+                "INSERT INTO app_settings (key,value) VALUES (%s,%s) "
+                "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value,"
+                " updated_at=now()", (k, v))
+        cur.execute("SELECT key, value FROM app_settings ORDER BY key")
+        return {r["key"]: r["value"] for r in cur.fetchall()}
+
+
+# ==================================================================
+# الأقسام (categories)
+# ==================================================================
+@app.get("/categories")
+def list_categories(active_only: bool = True):
+    q = "SELECT * FROM categories"
+    if active_only:
+        q += " WHERE is_active"
+    q += " ORDER BY sort_order, name_ar"
+    with db() as c, c.cursor() as cur:
+        cur.execute(q)
+        return rows(cur)
+
+
+@app.post("/admin/categories", dependencies=[Depends(require_admin)])
+def create_category(b: CategoryIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "INSERT INTO categories (name_ar,slug,icon,parent_id,sort_order,"
+            "is_active) VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
+            (b.name_ar, b.slug, b.icon, b.parent_id, b.sort_order, b.is_active))
+        return one(cur)
+
+
+@app.put("/admin/categories/{cid}", dependencies=[Depends(require_admin)])
+def update_category(cid: str, b: CategoryIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE categories SET name_ar=%s,slug=%s,icon=%s,parent_id=%s,"
+            "sort_order=%s,is_active=%s WHERE id=%s RETURNING *",
+            (b.name_ar, b.slug, b.icon, b.parent_id, b.sort_order,
+             b.is_active, cid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "قسم غير موجود")
+        return r
+
+
+@app.delete("/admin/categories/{cid}", dependencies=[Depends(require_admin)])
+def delete_category(cid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE categories SET is_active=false WHERE id=%s", (cid,))
+        return {"ok": True}
+
+
+# ==================================================================
+# الدليل (providers) — بحث وفلترة + خدمات + مواعيد
+# ==================================================================
+@app.get("/providers")
+def list_providers(
+    q: Optional[str] = Query(default=None, description="بحث بالاسم"),
+    category_id: Optional[str] = None,
+    category_slug: Optional[str] = None,
+    type: Optional[str] = Query(default=None, alias="type"),
+    featured: Optional[bool] = None,
+    open_now: Optional[bool] = None,
+    limit: int = Query(default=100, le=500),
+    offset: int = 0,
+):
+    sql = ("SELECT p.*, c.name_ar AS category_name, c.slug AS category_slug "
+           "FROM providers p LEFT JOIN categories c ON c.id=p.category_id "
+           "WHERE p.is_active")
+    args: list[Any] = []
+    if q:
+        sql += " AND p.name ILIKE %s"
+        args.append(f"%{q}%")
+    if category_id:
+        sql += " AND p.category_id=%s"
+        args.append(category_id)
+    if category_slug:
+        sql += " AND c.slug=%s"
+        args.append(category_slug)
+    if type:
+        sql += " AND p.type=%s"
+        args.append(type)
+    if featured is not None:
+        sql += " AND p.is_featured=%s"
+        args.append(featured)
+    if open_now is not None:
+        sql += " AND p.is_open_now=%s"
+        args.append(open_now)
+    sql += " ORDER BY p.is_featured DESC, p.rating_avg DESC, p.name LIMIT %s OFFSET %s"
+    args += [limit, offset]
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.get("/providers/{pid}")
+def get_provider(pid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT p.*, c.name_ar AS category_name FROM providers p "
+            "LEFT JOIN categories c ON c.id=p.category_id WHERE p.id=%s", (pid,))
+        p = one(cur)
+        if not p:
+            raise HTTPException(404, "مقدم خدمة غير موجود")
+        cur.execute("SELECT * FROM provider_services WHERE provider_id=%s "
+                    "AND is_active ORDER BY name", (pid,))
+        p["services"] = rows(cur)
+        cur.execute("SELECT * FROM provider_hours WHERE provider_id=%s "
+                    "ORDER BY day_of_week", (pid,))
+        p["hours"] = rows(cur)
+        cur.execute("SELECT * FROM doctor_profiles WHERE provider_id=%s", (pid,))
+        p["doctor_profile"] = one(cur)
+        return p
+
+
+@app.post("/admin/providers", dependencies=[Depends(require_admin)])
+def create_provider(b: ProviderIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "INSERT INTO providers (owner_user_id,category_id,type,name,"
+            "description,phone,whatsapp,address_text,latitude,longitude,"
+            "image_url,is_verified,is_featured,is_open_now,is_active) VALUES "
+            "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (b.owner_user_id, b.category_id, b.type, b.name, b.description,
+             b.phone, b.whatsapp, b.address_text, b.latitude, b.longitude,
+             b.image_url, b.is_verified, b.is_featured, b.is_open_now,
+             b.is_active))
+        return one(cur)
+
+
+@app.put("/admin/providers/{pid}", dependencies=[Depends(require_admin)])
+def update_provider(pid: str, b: ProviderIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE providers SET owner_user_id=%s,category_id=%s,type=%s,"
+            "name=%s,description=%s,phone=%s,whatsapp=%s,address_text=%s,"
+            "latitude=%s,longitude=%s,image_url=%s,is_verified=%s,"
+            "is_featured=%s,is_open_now=%s,is_active=%s WHERE id=%s RETURNING *",
+            (b.owner_user_id, b.category_id, b.type, b.name, b.description,
+             b.phone, b.whatsapp, b.address_text, b.latitude, b.longitude,
+             b.image_url, b.is_verified, b.is_featured, b.is_open_now,
+             b.is_active, pid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "مقدم خدمة غير موجود")
+        return r
+
+
+@app.delete("/admin/providers/{pid}", dependencies=[Depends(require_admin)])
+def delete_provider(pid: str):
+    """حذف ناعم: is_active=false حتى لا تنكسر الحجوزات القديمة."""
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE providers SET is_active=false WHERE id=%s", (pid,))
+        return {"ok": True}
+
+
+# ---- خدمات المقدم ومواعيده ----
+@app.get("/providers/{pid}/services")
+def list_services(pid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM provider_services WHERE provider_id=%s "
+                    "AND is_active ORDER BY name", (pid,))
+        return rows(cur)
+
+
+@app.post("/admin/providers/{pid}/services",
+          dependencies=[Depends(require_admin)])
+def create_service(pid: str, b: ServiceIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "INSERT INTO provider_services (provider_id,name,description,"
+            "price_from,price_to,duration_min,is_active) VALUES "
+            "(%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (pid, b.name, b.description, b.price_from, b.price_to,
+             b.duration_min, b.is_active))
+        return one(cur)
+
+
+@app.put("/admin/services/{sid}", dependencies=[Depends(require_admin)])
+def update_service(sid: str, b: ServiceIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE provider_services SET name=%s,description=%s,price_from=%s,"
+            "price_to=%s,duration_min=%s,is_active=%s WHERE id=%s RETURNING *",
+            (b.name, b.description, b.price_from, b.price_to, b.duration_min,
+             b.is_active, sid))
+        return one(cur)
+
+
+@app.delete("/admin/services/{sid}", dependencies=[Depends(require_admin)])
+def delete_service(sid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE provider_services SET is_active=false WHERE id=%s",
+                    (sid,))
+        return {"ok": True}
+
+
+@app.get("/providers/{pid}/hours")
+def list_hours(pid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM provider_hours WHERE provider_id=%s "
+                    "ORDER BY day_of_week", (pid,))
+        return rows(cur)
+
+
+@app.put("/admin/providers/{pid}/hours", dependencies=[Depends(require_admin)])
+def set_hours(pid: str, items: list[HoursIn]):
+    with db() as c, c.cursor() as cur:
+        for h in items:
+            cur.execute(
+                "INSERT INTO provider_hours (provider_id,day_of_week,open_time,"
+                "close_time,is_closed) VALUES (%s,%s,%s,%s,%s) "
+                "ON CONFLICT (provider_id,day_of_week) DO UPDATE SET "
+                "open_time=EXCLUDED.open_time,close_time=EXCLUDED.close_time,"
+                "is_closed=EXCLUDED.is_closed",
+                (pid, h.day_of_week, h.open_time, h.close_time, h.is_closed))
+        cur.execute("SELECT * FROM provider_hours WHERE provider_id=%s "
+                    "ORDER BY day_of_week", (pid,))
+        return rows(cur)
+
+
+@app.get("/providers/{pid}/availability")
+def list_availability(pid: str, from_date: Optional[date] = None):
+    sql = ("SELECT * FROM provider_availability WHERE provider_id=%s "
+           "AND NOT is_booked")
+    args: list[Any] = [pid]
+    if from_date:
+        sql += " AND work_date>=%s"
+        args.append(from_date)
+    else:
+        sql += " AND work_date>=CURRENT_DATE"
+    sql += " ORDER BY work_date, start_time"
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.post("/admin/providers/{pid}/availability",
+          dependencies=[Depends(require_admin)])
+def add_availability(pid: str, items: list[AvailabilityIn]):
+    with db() as c, c.cursor() as cur:
+        for a in items:
+            cur.execute(
+                "INSERT INTO provider_availability (provider_id,work_date,"
+                "start_time,end_time,is_booked) VALUES (%s,%s,%s,%s,%s) "
+                "ON CONFLICT (provider_id,work_date,start_time) DO NOTHING",
+                (pid, a.work_date, a.start_time, a.end_time, a.is_booked))
+        return {"ok": True, "added": len(items)}
+
+
+# ==================================================================
+# الحجوزات (bookings)
+# ==================================================================
+BOOKING_STATUSES = {"pending", "confirmed", "on_the_way", "done",
+                    "cancelled", "rejected"}
+
+
+@app.post("/bookings")
+def create_booking(b: BookingIn):
+    """إنشاء حجز برقم الموبايل والاسم فقط — المستخدم يُنشأ تلقائياً."""
+    with db() as c, c.cursor() as cur:
+        user = get_or_create_user(cur, b.phone, b.full_name)
+        cur.execute("SELECT id FROM providers WHERE id=%s AND is_active",
+                    (b.provider_id,))
+        if not cur.fetchone():
+            raise HTTPException(404, "مقدم الخدمة غير موجود")
+        cur.execute(
+            "INSERT INTO bookings (user_id,provider_id,service_id,"
+            "scheduled_date,scheduled_time,problem_desc,image_url) VALUES "
+            "(%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (user["id"], b.provider_id, b.service_id, b.scheduled_date,
+             b.scheduled_time, b.problem_desc, b.image_url))
+        booking = one(cur)
+        # حجز نفس الخانة الزمنية في جدول التوفر إن وُجدت
+        if b.scheduled_time:
+            cur.execute(
+                "UPDATE provider_availability SET is_booked=true WHERE "
+                "provider_id=%s AND work_date=%s AND start_time=%s",
+                (b.provider_id, b.scheduled_date, b.scheduled_time))
+        return booking
+
+
+@app.get("/bookings/by-phone/{phone}")
+def bookings_by_phone(phone: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT b.*, p.name AS provider_name, p.phone AS provider_phone,"
+            " s.name AS service_name FROM bookings b "
+            "JOIN users u ON u.id=b.user_id "
+            "JOIN providers p ON p.id=b.provider_id "
+            "LEFT JOIN provider_services s ON s.id=b.service_id "
+            "WHERE u.phone=%s ORDER BY b.created_at DESC", (phone,))
+        return rows(cur)
+
+
+@app.get("/admin/bookings", dependencies=[Depends(require_admin)])
+def admin_bookings(status: Optional[str] = None,
+                   provider_id: Optional[str] = None, limit: int = 200):
+    sql = ("SELECT b.*, u.full_name AS user_name, u.phone AS user_phone,"
+           " p.name AS provider_name FROM bookings b "
+           "JOIN users u ON u.id=b.user_id "
+           "JOIN providers p ON p.id=b.provider_id WHERE 1=1")
+    args: list[Any] = []
+    if status:
+        sql += " AND b.status=%s"
+        args.append(status)
+    if provider_id:
+        sql += " AND b.provider_id=%s"
+        args.append(provider_id)
+    sql += " ORDER BY b.created_at DESC LIMIT %s"
+    args.append(limit)
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.patch("/admin/bookings/{bid}/status",
+           dependencies=[Depends(require_admin)])
+@app.patch("/bookings/{bid}/status", dependencies=[Depends(require_admin)])
+def set_booking_status(bid: str, b: StatusIn):
+    if b.status not in BOOKING_STATUSES:
+        raise HTTPException(422, f"حالة غير صالحة: {sorted(BOOKING_STATUSES)}")
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE bookings SET status=%s, "
+            "price_agreed=COALESCE(%s,price_agreed), "
+            "admin_note=COALESCE(%s,admin_note) WHERE id=%s RETURNING *",
+            (b.status, b.price_agreed, b.admin_note, bid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "حجز غير موجود")
+        return r
+
+
+# ==================================================================
+# المنتجات والطلبات (products, orders, order_items)
+# ==================================================================
+@app.get("/products")
+def list_products(provider_id: Optional[str] = None,
+                  q: Optional[str] = None, active_only: bool = True):
+    sql = "SELECT * FROM products WHERE 1=1"
+    args: list[Any] = []
+    if active_only:
+        sql += " AND is_active"
+    if provider_id:
+        sql += " AND provider_id=%s"
+        args.append(provider_id)
+    if q:
+        sql += " AND name ILIKE %s"
+        args.append(f"%{q}%")
+    sql += " ORDER BY sort_order, name"
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.get("/products/{pid}")
+def get_product(pid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM products WHERE id=%s", (pid,))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "منتج غير موجود")
+        return r
+
+
+@app.post("/admin/products", dependencies=[Depends(require_admin)])
+def create_product(b: ProductIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "INSERT INTO products (provider_id,name,description,price,"
+            "old_price,unit,image_url,stock,is_active,sort_order) VALUES "
+            "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (b.provider_id, b.name, b.description, b.price, b.old_price,
+             b.unit, b.image_url, b.stock, b.is_active, b.sort_order))
+        return one(cur)
+
+
+@app.put("/admin/products/{pid}", dependencies=[Depends(require_admin)])
+def update_product(pid: str, b: ProductIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE products SET provider_id=%s,name=%s,description=%s,"
+            "price=%s,old_price=%s,unit=%s,image_url=%s,stock=%s,"
+            "is_active=%s,sort_order=%s WHERE id=%s RETURNING *",
+            (b.provider_id, b.name, b.description, b.price, b.old_price,
+             b.unit, b.image_url, b.stock, b.is_active, b.sort_order, pid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "منتج غير موجود")
+        return r
+
+
+@app.delete("/admin/products/{pid}", dependencies=[Depends(require_admin)])
+def delete_product(pid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE products SET is_active=false WHERE id=%s", (pid,))
+        return {"ok": True}
+
+
+ORDER_STATUSES = {"pending", "accepted", "preparing", "out_for_delivery",
+                  "delivered", "cancelled", "rejected"}
+
+
+@app.post("/orders")
+def create_order(b: OrderIn):
+    """إنشاء طلب: الأسعار تُقرأ من قاعدة البيانات، لا من العميل أبداً."""
+    if not b.items:
+        raise HTTPException(422, "الطلب فارغ")
+    with db() as c, c.cursor() as cur:
+        user = get_or_create_user(cur, b.phone, b.full_name)
+        address_id = None
+        if b.address_text:
+            cur.execute(
+                "INSERT INTO user_addresses (user_id,address_text) VALUES "
+                "(%s,%s) RETURNING id", (user["id"], b.address_text))
+            address_id = cur.fetchone()["id"]
+        subtotal = Decimal("0")
+        lines = []
+        for it in b.items:
+            cur.execute("SELECT * FROM products WHERE id=%s AND is_active",
+                        (it.product_id,))
+            p = cur.fetchone()
+            if not p:
+                raise HTTPException(404, f"منتج غير موجود: {it.product_id}")
+            if str(p["provider_id"]) != b.provider_id:
+                raise HTTPException(422, "كل منتجات الطلب من مقدم واحد")
+            if p["stock"] is not None and p["stock"] < it.quantity:
+                raise HTTPException(422, f"المخزون لا يكفي: {p['name']}")
+            subtotal += Decimal(str(p["price"])) * Decimal(str(it.quantity))
+            lines.append((p, it))
+        total = subtotal + Decimal(str(b.delivery_fee)) - Decimal(str(b.discount))
+        cur.execute(
+            "INSERT INTO orders (user_id,provider_id,address_id,subtotal,"
+            "delivery_fee,discount,total,payment_method,notes) VALUES "
+            "(%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (user["id"], b.provider_id, address_id, subtotal, b.delivery_fee,
+             b.discount, total, b.payment_method, b.notes))
+        order = cur.fetchone()
+        items_out = []
+        for p, it in lines:
+            cur.execute(
+                "INSERT INTO order_items (order_id,product_id,name_snapshot,"
+                "unit_price,quantity) VALUES (%s,%s,%s,%s,%s) RETURNING *",
+                (order["id"], p["id"], p["name"], p["price"], it.quantity))
+            items_out.append(clean(cur.fetchone()))
+            if p["stock"] is not None:
+                cur.execute("UPDATE products SET stock=stock-%s WHERE id=%s",
+                            (it.quantity, p["id"]))
+        result = clean(order)
+        result["items"] = items_out
+        return result  # يشمل order_no — رقم الطلب السهل للعميل
+
+
+def _order_with_items(cur, order: dict) -> dict:
+    cur.execute("SELECT * FROM order_items WHERE order_id=%s", (order["id"],))
+    out = clean(order)
+    out["items"] = rows(cur)
+    return out
+
+
+@app.get("/orders/by-phone/{phone}")
+def orders_by_phone(phone: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT o.*, p.name AS provider_name FROM orders o "
+            "JOIN users u ON u.id=o.user_id "
+            "JOIN providers p ON p.id=o.provider_id "
+            "WHERE u.phone=%s ORDER BY o.created_at DESC", (phone,))
+        return [_order_with_items(cur, o) for o in cur.fetchall()]
+
+
+@app.get("/admin/orders", dependencies=[Depends(require_admin)])
+def admin_orders(status: Optional[str] = None, limit: int = 200):
+    sql = ("SELECT o.*, u.full_name AS user_name, u.phone AS user_phone,"
+           " p.name AS provider_name FROM orders o "
+           "JOIN users u ON u.id=o.user_id "
+           "JOIN providers p ON p.id=o.provider_id WHERE 1=1")
+    args: list[Any] = []
+    if status:
+        sql += " AND o.status=%s"
+        args.append(status)
+    sql += " ORDER BY o.created_at DESC LIMIT %s"
+    args.append(limit)
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return [_order_with_items(cur, o) for o in cur.fetchall()]
+
+
+@app.patch("/admin/orders/{oid}/status", dependencies=[Depends(require_admin)])
+def set_order_status(oid: str, b: StatusIn):
+    if b.status not in ORDER_STATUSES:
+        raise HTTPException(422, f"حالة غير صالحة: {sorted(ORDER_STATUSES)}")
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE orders SET status=%s WHERE id=%s RETURNING *",
+                    (b.status, oid))
+        r = cur.fetchone()
+        if not r:
+            raise HTTPException(404, "طلب غير موجود")
+        return _order_with_items(cur, r)
+
+
+# ==================================================================
+# ركن الفلاح: أسعار السوق (market_prices)
+# ==================================================================
+@app.get("/market-prices")
+def list_market_prices(on_date: Optional[date] = None,
+                       category: Optional[str] = None):
+    """بدون تاريخ: أسعار اليوم، وإن لم توجد فأحدث تاريخ متاح."""
+    with db() as c, c.cursor() as cur:
+        if on_date is None:
+            cur.execute("SELECT max(price_date) AS d FROM market_prices")
+            on_date = cur.fetchone()["d"]
+            if on_date is None:
+                return []
+        sql = "SELECT * FROM market_prices WHERE price_date=%s"
+        args: list[Any] = [on_date]
+        if category:
+            sql += " AND category=%s"
+            args.append(category)
+        sql += " ORDER BY category, item_name"
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.post("/admin/market-prices", dependencies=[Depends(require_admin)])
+def upsert_market_price(b: MarketPriceIn):
+    d = b.price_date or date.today()
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "INSERT INTO market_prices (item_name,category,price,unit,"
+            "price_date,source_note) VALUES (%s,%s,%s,%s,%s,%s) "
+            "ON CONFLICT (item_name,price_date) DO UPDATE SET "
+            "category=EXCLUDED.category, price=EXCLUDED.price,"
+            " unit=EXCLUDED.unit, source_note=EXCLUDED.source_note "
+            "RETURNING *",
+            (b.item_name, b.category, b.price, b.unit, d, b.source_note))
+        return one(cur)
+
+
+@app.delete("/admin/market-prices/{mid}", dependencies=[Depends(require_admin)])
+def delete_market_price(mid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("DELETE FROM market_prices WHERE id=%s", (mid,))
+        return {"ok": True}
+
+
+# ==================================================================
+# المعدات الزراعية وحجزها (farm_equipment, equipment_bookings)
+# ==================================================================
+@app.get("/equipment")
+def list_equipment(available_only: bool = True, q: Optional[str] = None):
+    sql = "SELECT * FROM farm_equipment WHERE is_active"
+    args: list[Any] = []
+    if available_only:
+        sql += " AND is_available"
+    if q:
+        sql += " AND name ILIKE %s"
+        args.append(f"%{q}%")
+    sql += " ORDER BY name"
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.post("/admin/equipment", dependencies=[Depends(require_admin)])
+def create_equipment(b: EquipmentIn):
+    with db() as c, c.cursor() as cur:
+        owner_id = None
+        if b.owner_phone:
+            owner_id = get_or_create_user(cur, b.owner_phone,
+                                          b.owner_name)["id"]
+        cur.execute(
+            "INSERT INTO farm_equipment (owner_user_id,name,description,"
+            "price_per_day,price_per_hour,phone,image_url,is_available,"
+            "is_active) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (owner_id, b.name, b.description, b.price_per_day,
+             b.price_per_hour, b.phone, b.image_url, b.is_available,
+             b.is_active))
+        return one(cur)
+
+
+@app.put("/admin/equipment/{eid}", dependencies=[Depends(require_admin)])
+def update_equipment(eid: str, b: EquipmentIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE farm_equipment SET name=%s,description=%s,price_per_day=%s,"
+            "price_per_hour=%s,phone=%s,image_url=%s,is_available=%s,"
+            "is_active=%s WHERE id=%s RETURNING *",
+            (b.name, b.description, b.price_per_day, b.price_per_hour, b.phone,
+             b.image_url, b.is_available, b.is_active, eid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "معدة غير موجودة")
+        return r
+
+
+@app.delete("/admin/equipment/{eid}", dependencies=[Depends(require_admin)])
+def delete_equipment(eid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE farm_equipment SET is_active=false WHERE id=%s",
+                    (eid,))
+        return {"ok": True}
+
+
+@app.post("/equipment-bookings")
+def create_equipment_booking(b: EquipmentBookingIn):
+    with db() as c, c.cursor() as cur:
+        user = get_or_create_user(cur, b.phone, b.full_name)
+        cur.execute("SELECT id FROM farm_equipment WHERE id=%s AND is_active "
+                    "AND is_available", (b.equipment_id,))
+        if not cur.fetchone():
+            raise HTTPException(404, "المعدة غير موجودة أو غير متاحة")
+        cur.execute(
+            "INSERT INTO equipment_bookings (equipment_id,user_id,book_date,"
+            "hours,notes) VALUES (%s,%s,%s,%s,%s) RETURNING *",
+            (b.equipment_id, user["id"], b.book_date, b.hours, b.notes))
+        return one(cur)
+
+
+@app.get("/equipment-bookings/by-phone/{phone}")
+def equipment_bookings_by_phone(phone: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT eb.*, e.name AS equipment_name, e.phone AS equipment_phone"
+            " FROM equipment_bookings eb "
+            "JOIN users u ON u.id=eb.user_id "
+            "JOIN farm_equipment e ON e.id=eb.equipment_id "
+            "WHERE u.phone=%s ORDER BY eb.created_at DESC", (phone,))
+        return rows(cur)
+
+
+@app.patch("/admin/equipment-bookings/{bid}/status",
+           dependencies=[Depends(require_admin)])
+def set_equipment_booking_status(bid: str, b: StatusIn):
+    if b.status not in BOOKING_STATUSES:
+        raise HTTPException(422, f"حالة غير صالحة: {sorted(BOOKING_STATUSES)}")
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE equipment_bookings SET status=%s WHERE id=%s "
+                    "RETURNING *", (b.status, bid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "حجز معدة غير موجود")
+        return r
+
+
+# ==================================================================
+# سوق القرية (marketplace_listings)
+# ==================================================================
+@app.get("/marketplace")
+def list_listings(category_id: Optional[str] = None, q: Optional[str] = None,
+                  limit: int = 100):
+    sql = ("SELECT l.*, u.full_name AS seller_name FROM marketplace_listings l "
+           "JOIN users u ON u.id=l.seller_id WHERE l.status='active' "
+           "AND (l.expires_at IS NULL OR l.expires_at>now())")
+    args: list[Any] = []
+    if category_id:
+        sql += " AND l.category_id=%s"
+        args.append(category_id)
+    if q:
+        sql += " AND l.title ILIKE %s"
+        args.append(f"%{q}%")
+    sql += " ORDER BY l.created_at DESC LIMIT %s"
+    args.append(limit)
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.post("/marketplace")
+def create_listing(b: ListingIn):
+    """إعلان جديد يدخل بحالة pending — لا يظهر إلا بعد موافقة الإدارة."""
+    with db() as c, c.cursor() as cur:
+        user = get_or_create_user(cur, b.phone, b.full_name)
+        cur.execute(
+            "INSERT INTO marketplace_listings (seller_id,category_id,title,"
+            "description,price,image_url,phone) VALUES (%s,%s,%s,%s,%s,%s,%s)"
+            " RETURNING *",
+            (user["id"], b.category_id, b.title, b.description, b.price,
+             b.image_url, b.listing_phone or b.phone))
+        return one(cur)
+
+
+@app.get("/marketplace/by-phone/{phone}")
+def listings_by_phone(phone: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT l.* FROM marketplace_listings l JOIN users u "
+            "ON u.id=l.seller_id WHERE u.phone=%s ORDER BY l.created_at DESC",
+            (phone,))
+        return rows(cur)
+
+
+@app.get("/admin/marketplace", dependencies=[Depends(require_admin)])
+def admin_listings(status: Optional[str] = "pending", limit: int = 200):
+    sql = "SELECT * FROM marketplace_listings"
+    args: list[Any] = []
+    if status:
+        sql += " WHERE status=%s"
+        args.append(status)
+    sql += " ORDER BY created_at DESC LIMIT %s"
+    args.append(limit)
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.patch("/admin/marketplace/{lid}/status",
+           dependencies=[Depends(require_admin)])
+def set_listing_status(lid: str, b: StatusIn):
+    allowed = {"pending", "active", "sold", "hidden", "rejected"}
+    if b.status not in allowed:
+        raise HTTPException(422, f"حالة غير صالحة: {sorted(allowed)}")
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE marketplace_listings SET status=%s WHERE id=%s "
+                    "RETURNING *", (b.status, lid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "إعلان سوق غير موجود")
+        return r
+
+
+# ==================================================================
+# إعلانات القرية (announcements)
+# ==================================================================
+@app.get("/announcements")
+def list_announcements(limit: int = 50):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT * FROM announcements WHERE is_active "
+            "AND (starts_at IS NULL OR starts_at<=now()) "
+            "AND (ends_at IS NULL OR ends_at>now()) "
+            "ORDER BY is_pinned DESC, created_at DESC LIMIT %s", (limit,))
+        return rows(cur)
+
+
+@app.post("/admin/announcements", dependencies=[Depends(require_admin)])
+def create_announcement(b: AnnouncementIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "INSERT INTO announcements (type,title,body,image_url,is_pinned,"
+            "starts_at,ends_at,is_active) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+            "RETURNING *",
+            (b.type, b.title, b.body, b.image_url, b.is_pinned, b.starts_at,
+             b.ends_at, b.is_active))
+        return one(cur)
+
+
+@app.put("/admin/announcements/{aid}", dependencies=[Depends(require_admin)])
+def update_announcement(aid: str, b: AnnouncementIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE announcements SET type=%s,title=%s,body=%s,image_url=%s,"
+            "is_pinned=%s,starts_at=%s,ends_at=%s,is_active=%s WHERE id=%s "
+            "RETURNING *",
+            (b.type, b.title, b.body, b.image_url, b.is_pinned, b.starts_at,
+             b.ends_at, b.is_active, aid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "إعلان غير موجود")
+        return r
+
+
+@app.delete("/admin/announcements/{aid}", dependencies=[Depends(require_admin)])
+def delete_announcement(aid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE announcements SET is_active=false WHERE id=%s",
+                    (aid,))
+        return {"ok": True}
+
+
+# ==================================================================
+# الطوارئ و SOS (emergency_contacts, sos_alerts)
+# ==================================================================
+@app.get("/emergency-contacts")
+def list_emergency_contacts():
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM emergency_contacts WHERE is_active "
+                    "ORDER BY sort_order, name")
+        return rows(cur)
+
+
+@app.post("/admin/emergency-contacts", dependencies=[Depends(require_admin)])
+def create_emergency_contact(b: EmergencyContactIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "INSERT INTO emergency_contacts (name,phone,sort_order,is_active) "
+            "VALUES (%s,%s,%s,%s) RETURNING *",
+            (b.name, b.phone, b.sort_order, b.is_active))
+        return one(cur)
+
+
+@app.put("/admin/emergency-contacts/{eid}",
+         dependencies=[Depends(require_admin)])
+def update_emergency_contact(eid: str, b: EmergencyContactIn):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "UPDATE emergency_contacts SET name=%s,phone=%s,sort_order=%s,"
+            "is_active=%s WHERE id=%s RETURNING *",
+            (b.name, b.phone, b.sort_order, b.is_active, eid))
+        return one(cur)
+
+
+@app.delete("/admin/emergency-contacts/{eid}",
+            dependencies=[Depends(require_admin)])
+def delete_emergency_contact(eid: str):
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE emergency_contacts SET is_active=false WHERE id=%s",
+                    (eid,))
+        return {"ok": True}
+
+
+@app.post("/sos")
+def create_sos(b: SosIn):
+    """تنبيه طوارئ من التطبيق برقم الموبايل — المستخدم يُنشأ تلقائياً."""
+    with db() as c, c.cursor() as cur:
+        user = get_or_create_user(cur, b.phone, b.full_name)
+        cur.execute(
+            "INSERT INTO sos_alerts (user_id,latitude,longitude,message) "
+            "VALUES (%s,%s,%s,%s) RETURNING *",
+            (user["id"], b.latitude, b.longitude, b.message))
+        return one(cur)
+
+
+@app.get("/admin/sos", dependencies=[Depends(require_admin)])
+def admin_sos(status: Optional[str] = "new", limit: int = 100):
+    sql = ("SELECT s.*, u.full_name AS user_name, u.phone AS user_phone "
+           "FROM sos_alerts s JOIN users u ON u.id=s.user_id WHERE 1=1")
+    args: list[Any] = []
+    if status:
+        sql += " AND s.status=%s"
+        args.append(status)
+    sql += " ORDER BY s.created_at DESC LIMIT %s"
+    args.append(limit)
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+@app.patch("/admin/sos/{sid}/status", dependencies=[Depends(require_admin)])
+def set_sos_status(sid: str, b: StatusIn):
+    allowed = {"new", "acknowledged", "resolved", "false_alarm"}
+    if b.status not in allowed:
+        raise HTTPException(422, f"حالة غير صالحة: {sorted(allowed)}")
+    with db() as c, c.cursor() as cur:
+        resolved = "resolved_at=now()," if b.status in (
+            "resolved", "false_alarm") else ""
+        cur.execute(
+            f"UPDATE sos_alerts SET status=%s, {resolved} handled_by=NULL "
+            "WHERE id=%s RETURNING *", (b.status, sid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "تنبيه غير موجود")
+        return r
+
+
+# ==================================================================
+# التقييمات (reviews) — وتحديث متوسط المقدم تلقائياً
+# ==================================================================
+@app.get("/reviews")
+def list_reviews(provider_id: str, limit: int = 100):
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT r.*, u.full_name AS user_name FROM reviews r "
+            "JOIN users u ON u.id=r.user_id WHERE r.provider_id=%s "
+            "AND r.is_visible ORDER BY r.created_at DESC LIMIT %s",
+            (provider_id, limit))
+        return rows(cur)
+
+
+@app.post("/reviews")
+def create_review(b: ReviewIn):
+    with db() as c, c.cursor() as cur:
+        user = get_or_create_user(cur, b.phone, b.full_name)
+        cur.execute(
+            "INSERT INTO reviews (user_id,provider_id,booking_id,rating,"
+            "comment) VALUES (%s,%s,%s,%s,%s) "
+            "ON CONFLICT (user_id,provider_id,booking_id) DO UPDATE SET "
+            "rating=EXCLUDED.rating, comment=EXCLUDED.comment RETURNING *",
+            (user["id"], b.provider_id, b.booking_id, b.rating, b.comment))
+        review = one(cur)
+        cur.execute(
+            "UPDATE providers SET rating_avg=(SELECT COALESCE(avg(rating),0)"
+            " FROM reviews WHERE provider_id=%s AND is_visible), "
+            "rating_count=(SELECT count(*) FROM reviews WHERE provider_id=%s "
+            "AND is_visible) WHERE id=%s",
+            (b.provider_id, b.provider_id, b.provider_id))
+        return review
+
+
+@app.patch("/admin/reviews/{rid}/visibility",
+           dependencies=[Depends(require_admin)])
+def set_review_visibility(rid: str, visible: bool = True):
+    with db() as c, c.cursor() as cur:
+        cur.execute("UPDATE reviews SET is_visible=%s WHERE id=%s RETURNING *",
+                    (visible, rid))
+        return one(cur)
+
+
+# ==================================================================
+# لوحة تحكم الإدارة: إحصائيات + مستخدمون
+# ==================================================================
+@app.get("/admin/stats", dependencies=[Depends(require_admin)])
+def admin_stats():
+    """من الـ View الجاهز في السكيما: v_admin_stats (صف واحد)."""
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM v_admin_stats")
+        return one(cur) or {}
+
+
+@app.get("/admin/users", dependencies=[Depends(require_admin)])
+def admin_users(role: Optional[str] = None, q: Optional[str] = None,
+                limit: int = 200):
+    sql = ("SELECT id,full_name,phone,role,avatar_url,is_active,is_verified,"
+           "created_at,last_seen_at FROM users WHERE 1=1")
+    args: list[Any] = []
+    if role:
+        sql += " AND role=%s"
+        args.append(role)
+    if q:
+        sql += " AND (full_name ILIKE %s OR phone ILIKE %s)"
+        args += [f"%{q}%", f"%{q}%"]
+    sql += " ORDER BY created_at DESC LIMIT %s"
+    args.append(limit)
+    with db() as c, c.cursor() as cur:
+        cur.execute(sql, args)
+        return rows(cur)
+
+
+class UserAdminIn(BaseModel):
+    role: Optional[str] = None  # citizen|provider|courier|admin
+    is_active: Optional[bool] = None
+    is_verified: Optional[bool] = None
+
+
+@app.patch("/admin/users/{uid}", dependencies=[Depends(require_admin)])
+def admin_update_user(uid: str, b: UserAdminIn):
+    sets, args = [], []
+    if b.role is not None:
+        if b.role not in {"citizen", "provider", "courier", "admin"}:
+            raise HTTPException(422, "دور غير صالح")
+        sets.append("role=%s")
+        args.append(b.role)
+    if b.is_active is not None:
+        sets.append("is_active=%s")
+        args.append(b.is_active)
+    if b.is_verified is not None:
+        sets.append("is_verified=%s")
+        args.append(b.is_verified)
+    if not sets:
+        raise HTTPException(422, "لا تعديلات")
+    with db() as c, c.cursor() as cur:
+        cur.execute(f"UPDATE users SET {', '.join(sets)} WHERE id=%s "
+                    "RETURNING id,full_name,phone,role,is_active,is_verified",
+                    (*args, uid))
+        r = one(cur)
+        if not r:
+            raise HTTPException(404, "مستخدم غير موجود")
+        return r
+
+
+@app.get("/users/by-phone/{phone}")
+def user_by_phone(phone: str):
+    """ملف المواطن + عناوينه (بدون أي بيانات حساسة)."""
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT id,full_name,phone,role,avatar_url,is_active,created_at "
+            "FROM users WHERE phone=%s", (phone,))
+        u = one(cur)
+        if not u:
+            raise HTTPException(404, "مستخدم غير موجود")
+        cur.execute("SELECT * FROM user_addresses WHERE user_id=%s "
+                    "ORDER BY is_default DESC, created_at", (u["id"],))
+        u["addresses"] = rows(cur)
+        return u
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0",
+                port=int(os.environ.get("PORT", "8000")))
