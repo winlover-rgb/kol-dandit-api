@@ -1398,6 +1398,13 @@ def ensure_otp_table():
                 consumed boolean NOT NULL DEFAULT false,
                 created_at timestamptz NOT NULL DEFAULT now()
             )""")
+        # مواءمة مع جدول قديم موجود من مخطط التطبيق الأصلي (أعمدة ناقصة)
+        cur.execute("ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS "
+                    "purpose text NOT NULL DEFAULT 'login'")
+        cur.execute("ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS "
+                    "attempts int NOT NULL DEFAULT 0")
+        cur.execute("ALTER TABLE otp_codes ADD COLUMN IF NOT EXISTS "
+                    "consumed boolean NOT NULL DEFAULT false")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_otp_codes_phone "
                     "ON otp_codes (phone, created_at DESC)")
     _otp_table_ready = True
