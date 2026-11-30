@@ -1598,6 +1598,57 @@ def admin_db_tables():
         return {"tables": tables, "views": views}
 
 
+def _json_safe(v):
+    """تحويل قيمة من القاعدة إلى قيمة آمنة لـ JSON: الأنواع
+    الأساسية تمر كما هي، وكل ما عداها (تواريخ، UUID، Decimal،
+    bytes...) يتحوّل إلى نص."""
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    if isinstance(v, dict):
+        return {str(k): _json_safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_json_safe(x) for x in v]
+    return str(v)
+
+
+@app.get("/admin/kd-dump", dependencies=[Depends(require_admin_any)])
+def admin_kd_dump():
+    """فحص جداول kd_* القديمة (قراءة فقط): لكل جدول — أعمدته
+    (الاسم والنوع بترتيب التعريف) وحتى 200 صف بكل الأعمدة،
+    بقيم آمنة لـ JSON. الجدول غير الموجود يرجع بقائمتين
+    فارغتين. التفويض: مفتاح الإدارة أو رقم مسؤول نشط مثل
+    باقي نقاط الإدارة. لا يكتب أي شيء في القاعدة."""
+    kd_tables = ["kd_categories", "kd_providers", "kd_news",
+                 "kd_emergency", "kd_users", "kd_flags", "kd_otp",
+                 "kd_relatives", "kd_requests"]
+    out: dict = {}
+    with db() as c, c.cursor() as cur:
+        for name in kd_tables:
+            cur.execute(
+                "SELECT column_name, data_type FROM "
+                "information_schema.columns WHERE table_schema='public' "
+                "AND table_name=%s ORDER BY ordinal_position",
+                (name,))
+            cols = [{"name": r["column_name"], "type": r["data_type"]}
+                    for r in cur.fetchall()]
+            if not cols:
+                out[name] = {"columns": [], "rows": []}
+                continue
+            table_rows: list = []
+            try:
+                with c.transaction():
+                    cur.execute(psycopg.sql.SQL(
+                        "SELECT * FROM {} LIMIT 200").format(
+                            psycopg.sql.Identifier(name)))
+                    table_rows = [
+                        {k: _json_safe(v) for k, v in row.items()}
+                        for row in cur.fetchall()]
+            except Exception:
+                table_rows = []
+            out[name] = {"columns": cols, "rows": table_rows}
+        return out
+
+
 @app.get("/users/by-phone/{phone}")
 def user_by_phone(phone: str):
     """ملف المواطن + عناوينه (بدون أي بيانات حساسة)."""
