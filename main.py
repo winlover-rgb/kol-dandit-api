@@ -1376,7 +1376,7 @@ def admin_stats():
         return one(cur) or {}
 
 
-@app.get("/admin/users", dependencies=[Depends(require_admin)])
+@app.get("/admin/users", dependencies=[Depends(require_admin_any)])
 def admin_users(role: Optional[str] = None, q: Optional[str] = None,
                 limit: int = 200):
     sql = ("SELECT id,full_name,phone,role,avatar_url,is_active,is_verified,"
@@ -1458,6 +1458,54 @@ def ban_user(b: BanUserIn,
         if not r:
             raise HTTPException(404, "مستخدم غير موجود بهذا الرقم")
         return {"ok": True, "banned": b.banned, "user": r}
+
+
+class ResetPasswordIn(BaseModel):
+    phone: str                         # رقم المستهدف (أي صيغة مصرية)
+    new_password: str                  # كلمة المرور الجديدة
+    admin_phone: Optional[str] = None  # بديل تفويض: رقم مسؤول نشط
+
+
+@app.post("/admin/users/reset-password",
+          dependencies=[Depends(require_admin_any)])
+def reset_user_password(
+        b: ResetPasswordIn,
+        admin_phone: Optional[str] = None,
+        x_user_phone: Optional[str] = Header(default=None)):
+    """إعادة تعيين كلمة مرور مستخدم من الإدارة (حالة نسيان كلمة
+    المرور): التفويض بمفتاح الإدارة أو رقم مسؤول نشط (ترويسة
+    X-User-Phone أو حقل/معامل admin_phone). كلمة المرور الجديدة
+    4 أحرف على الأقل وتُجزّأ بنفس _hash_password. مستخدم غير
+    موجود → 404. إعادة تعيين كلمة مرور مسؤول آخر → 403 (النفس
+    مسموحة)، والمستخدم المحظور (is_active=false) يمكن إعادة
+    تعيين كلمته أيضاً."""
+    new_password = b.new_password or ""
+    if len(new_password) < 4:
+        raise HTTPException(
+            400, "كلمة المرور قصيرة جداً — 4 أحرف على الأقل")
+    target = normalize_eg_phone(b.phone)
+    caller = (x_user_phone or b.admin_phone or admin_phone
+              or "").strip()
+    caller_forms: list = []
+    if caller:
+        try:
+            caller_forms = _phone_forms(normalize_eg_phone(caller))
+        except HTTPException:
+            caller_forms = _phone_forms(caller)
+    ensure_users_password_column()
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM users WHERE phone = ANY(%s)",
+                    (_phone_forms(target),))
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(404, "مستخدم غير موجود بهذا الرقم")
+        if user.get("role") == "admin" and caller_forms \
+                and user["phone"] not in caller_forms:
+            raise HTTPException(
+                403, "لا يمكنك إعادة تعيين كلمة مرور مسؤول آخر")
+        cur.execute("UPDATE users SET password_hash=%s WHERE id=%s",
+                    (_hash_password(new_password), user["id"]))
+        return {"ok": True}
 
 
 @app.get("/users/by-phone/{phone}")
@@ -1904,6 +1952,45 @@ def login(b: LoginIn):
         user = _ensure_configured_admin(cur, user)
         return {"ok": True,
                 "user": _public_user(cur, user["id"]) or clean(user)}
+
+
+class ChangePasswordIn(BaseModel):
+    phone: str
+    old_password: str
+    new_password: str
+
+
+@app.post("/auth/change-password")
+def change_password(b: ChangePasswordIn):
+    """تغيير كلمة المرور بنفسك: نتحقق من كلمة المرور الحالية
+    أولاً (_check_password) ثم نضبط الجديدة بنفس _hash_password.
+    الجديدة 4 أحرف على الأقل (400). حساب محظور → 403 بنفس رسالة
+    تسجيل الدخول؛ كلمة مرور حالية خاطئة أو رقم غير موجود → 401
+    بنفس رسالة الدخول (لا نكشف أيَّهما الخطأ)."""
+    phone = normalize_eg_phone(b.phone)
+    new_password = b.new_password or ""
+    if len(new_password) < 4:
+        raise HTTPException(
+            400, "كلمة المرور قصيرة جداً — 4 أحرف على الأقل")
+    ensure_users_password_column()
+    with db() as c, c.cursor() as cur:
+        cur.execute("SELECT * FROM users WHERE phone = ANY(%s)",
+                    (_phone_forms(phone),))
+        user = cur.fetchone()
+        if not user:
+            raise HTTPException(
+                401, "رقم الموبايل أو كلمة المرور غير صحيحة")
+        if not user["is_active"]:
+            raise HTTPException(
+                403, "هذا الحساب محظور من استخدام التطبيق — "
+                     "تواصل مع الإدارة")
+        if not _check_password(b.old_password or "",
+                               user.get("password_hash")):
+            raise HTTPException(
+                401, "رقم الموبايل أو كلمة المرور غير صحيحة")
+        cur.execute("UPDATE users SET password_hash=%s WHERE id=%s",
+                    (_hash_password(new_password), user["id"]))
+        return {"ok": True}
 
 
 # ==================================================================
