@@ -1566,6 +1566,38 @@ def reset_user_password(
         return {"ok": True}
 
 
+@app.get("/admin/db-tables", dependencies=[Depends(require_admin_any)])
+def admin_db_tables():
+    """فحص قاعدة البيانات (قراءة فقط): كل الجداول الأساسية في
+    مخطط public — بما فيها جداول لا يستخدمها التطبيق — مع عدد
+    صفوف كل جدول بالعدّ الفعلي COUNT(*)، وأسماء الـ Views.
+    التفويض: مفتاح الإدارة أو رقم مسؤول نشط مثل باقي نقاط
+    الإدارة. لو فشل عدّ جدول معيّن تُرجع قيمته -1 بدل إفشال
+    الطلب كله. لا يكتب أي شيء في القاعدة."""
+    with db() as c, c.cursor() as cur:
+        cur.execute(
+            "SELECT table_name, table_type FROM information_schema.tables "
+            "WHERE table_schema='public' ORDER BY table_name")
+        catalog = cur.fetchall()
+        views = [r["table_name"] for r in catalog
+                 if r["table_type"] == "VIEW"]
+        tables = []
+        for r in catalog:
+            if r["table_type"] != "BASE TABLE":
+                continue
+            name = r["table_name"]
+            try:
+                with c.transaction():
+                    cur.execute(psycopg.sql.SQL(
+                        "SELECT COUNT(*) AS n FROM {}").format(
+                            psycopg.sql.Identifier(name)))
+                    count = cur.fetchone()["n"]
+            except Exception:
+                count = -1
+            tables.append({"name": name, "rows": count})
+        return {"tables": tables, "views": views}
+
+
 @app.get("/users/by-phone/{phone}")
 def user_by_phone(phone: str):
     """ملف المواطن + عناوينه (بدون أي بيانات حساسة)."""
