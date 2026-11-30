@@ -444,6 +444,19 @@ def health_db():
         return {"db": "ok", "row": one(cur)}
 
 
+@app.get("/public/stats")
+def public_stats():
+    """إحصائية عامة (بدون تسجيل دخول) للعرض أعلى التطبيق:
+    عدد المستخدمين المسجلين. عند أي خطأ في القاعدة ترجع 0 بدل التعطّل."""
+    try:
+        with db() as c, c.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM users")
+            r = one(cur)
+            return {"users_count": int(r["n"]) if r else 0}
+    except Exception:
+        return {"users_count": 0}
+
+
 @app.get("/settings")
 def get_settings():
     """كل الإعدادات كقاموس: app_name, village_name, logo_url..."""
