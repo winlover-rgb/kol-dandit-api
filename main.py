@@ -273,7 +273,7 @@ class SettingsIn(BaseModel):
 
 class CategoryIn(BaseModel):
     name_ar: str
-    slug: str
+    slug: Optional[str] = None  # اختياري: يُولّد تلقائياً عند الإنشاء لو غاب
     icon: Optional[str] = None
     parent_id: Optional[str] = None
     sort_order: int = 0
@@ -281,6 +281,7 @@ class CategoryIn(BaseModel):
 
 class ProviderIn(BaseModel):
     owner_user_id: Optional[str] = None
+    owner_name: Optional[str] = None  # اسم صاحب النشاط (نص حر يُعرض في الكارت)
     category_id: Optional[str] = None
     type: str  # shop|craftsman|doctor|pharmacy|restaurant|grocery|service|farm|other
     name: str
@@ -487,13 +488,24 @@ def list_categories(active_only: bool = True):
         return rows(cur)
 
 
-@app.post("/admin/categories", dependencies=[Depends(require_admin)])
+def _gen_category_slug(cur) -> str:
+    """معرّف (slug) فريد تلقائي لقسم جديد لم يُرسل معه slug —
+    الأسماء العربية لا تُختصر تلقائياً بشكل موثوق، فنولّد cat-<hex>."""
+    while True:
+        slug = "cat-" + secrets.token_hex(3)
+        cur.execute("SELECT 1 FROM categories WHERE slug=%s", (slug,))
+        if not cur.fetchone():
+            return slug
+
+
+@app.post("/admin/categories", dependencies=[Depends(require_admin_any)])
 def create_category(b: CategoryIn):
     with db() as c, c.cursor() as cur:
+        slug = (b.slug or "").strip() or _gen_category_slug(cur)
         cur.execute(
             "INSERT INTO categories (name_ar,slug,icon,parent_id,sort_order,"
             "is_active) VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
-            (b.name_ar, b.slug, b.icon, b.parent_id, b.sort_order, b.is_active))
+            (b.name_ar, slug, b.icon, b.parent_id, b.sort_order, b.is_active))
         return one(cur)
 
 
@@ -501,10 +513,10 @@ def create_category(b: CategoryIn):
 def update_category(cid: str, b: CategoryIn):
     with db() as c, c.cursor() as cur:
         cur.execute(
-            "UPDATE categories SET name_ar=%s,slug=%s,icon=%s,parent_id=%s,"
-            "sort_order=%s,is_active=%s WHERE id=%s RETURNING *",
-            (b.name_ar, b.slug, b.icon, b.parent_id, b.sort_order,
-             b.is_active, cid))
+            "UPDATE categories SET name_ar=%s,slug=COALESCE(%s,slug),icon=%s,"
+            "parent_id=%s,sort_order=%s,is_active=%s WHERE id=%s RETURNING *",
+            (b.name_ar, (b.slug or "").strip() or None, b.icon, b.parent_id,
+             b.sort_order, b.is_active, cid))
         r = one(cur)
         if not r:
             raise HTTPException(404, "قسم غير موجود")
@@ -521,6 +533,33 @@ def delete_category(cid: str):
 # ==================================================================
 # الدليل (providers) — بحث وفلترة + خدمات + مواعيد
 # ==================================================================
+_providers_owner_ready = False
+
+
+def ensure_providers_owner_column():
+    """إضافة عمود owner_name (اسم صاحب النشاط) لجدول providers عند
+    الحاجة (آمن للتكرار، مرة لكل عملية) — بنفس نمط
+    ensure_users_password_column. نقاط القراءة تستخدم SELECT p.*
+    فيمرّ الحقل تلقائياً في الردود بمجرد وجود العمود."""
+    global _providers_owner_ready
+    if _providers_owner_ready:
+        return
+    with db() as c, c.cursor() as cur:
+        cur.execute("ALTER TABLE providers ADD COLUMN IF NOT EXISTS "
+                    "owner_name text")
+    _providers_owner_ready = True
+
+
+@app.on_event("startup")
+def _providers_owner_startup():
+    """إضافة العمود عند إقلاع الخادم — دون منع الإقلاع لو القاعدة
+    غير متاحة مؤقتاً (سيُضاف كسولاً عند أول قراءة/إنشاء)."""
+    try:
+        ensure_providers_owner_column()
+    except Exception:
+        pass
+
+
 @app.get("/providers")
 def list_providers(
     q: Optional[str] = Query(default=None, description="بحث بالاسم"),
@@ -556,6 +595,7 @@ def list_providers(
         args.append(open_now)
     sql += " ORDER BY p.is_featured DESC, p.rating_avg DESC, p.name LIMIT %s OFFSET %s"
     args += [limit, offset]
+    ensure_providers_owner_column()
     with db() as c, c.cursor() as cur:
         cur.execute(sql, args)
         return rows(cur)
@@ -563,6 +603,7 @@ def list_providers(
 
 @app.get("/providers/{pid}")
 def get_provider(pid: str):
+    ensure_providers_owner_column()
     with db() as c, c.cursor() as cur:
         cur.execute(
             "SELECT p.*, c.name_ar AS category_name FROM providers p "
@@ -583,31 +624,35 @@ def get_provider(pid: str):
 
 @app.post("/admin/providers", dependencies=[Depends(require_admin_any)])
 def create_provider(b: ProviderIn):
+    ensure_providers_owner_column()
     with db() as c, c.cursor() as cur:
         cur.execute(
-            "INSERT INTO providers (owner_user_id,category_id,type,name,"
-            "description,phone,whatsapp,address_text,latitude,longitude,"
-            "image_url,is_verified,is_featured,is_open_now,is_active) VALUES "
-            "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-            (b.owner_user_id, b.category_id, b.type, b.name, b.description,
-             b.phone, b.whatsapp, b.address_text, b.latitude, b.longitude,
-             b.image_url, b.is_verified, b.is_featured, b.is_open_now,
-             b.is_active))
+            "INSERT INTO providers (owner_user_id,owner_name,category_id,"
+            "type,name,description,phone,whatsapp,address_text,latitude,"
+            "longitude,image_url,is_verified,is_featured,is_open_now,"
+            "is_active) VALUES "
+            "(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (b.owner_user_id, b.owner_name, b.category_id, b.type, b.name,
+             b.description, b.phone, b.whatsapp, b.address_text, b.latitude,
+             b.longitude, b.image_url, b.is_verified, b.is_featured,
+             b.is_open_now, b.is_active))
         return one(cur)
 
 
 @app.put("/admin/providers/{pid}", dependencies=[Depends(require_admin)])
 def update_provider(pid: str, b: ProviderIn):
+    ensure_providers_owner_column()
     with db() as c, c.cursor() as cur:
         cur.execute(
-            "UPDATE providers SET owner_user_id=%s,category_id=%s,type=%s,"
-            "name=%s,description=%s,phone=%s,whatsapp=%s,address_text=%s,"
-            "latitude=%s,longitude=%s,image_url=%s,is_verified=%s,"
-            "is_featured=%s,is_open_now=%s,is_active=%s WHERE id=%s RETURNING *",
-            (b.owner_user_id, b.category_id, b.type, b.name, b.description,
-             b.phone, b.whatsapp, b.address_text, b.latitude, b.longitude,
-             b.image_url, b.is_verified, b.is_featured, b.is_open_now,
-             b.is_active, pid))
+            "UPDATE providers SET owner_user_id=%s,owner_name=%s,"
+            "category_id=%s,type=%s,name=%s,description=%s,phone=%s,"
+            "whatsapp=%s,address_text=%s,latitude=%s,longitude=%s,"
+            "image_url=%s,is_verified=%s,is_featured=%s,is_open_now=%s,"
+            "is_active=%s WHERE id=%s RETURNING *",
+            (b.owner_user_id, b.owner_name, b.category_id, b.type, b.name,
+             b.description, b.phone, b.whatsapp, b.address_text, b.latitude,
+             b.longitude, b.image_url, b.is_verified, b.is_featured,
+             b.is_open_now, b.is_active, pid))
         r = one(cur)
         if not r:
             raise HTTPException(404, "مقدم خدمة غير موجود")
