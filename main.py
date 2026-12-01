@@ -522,7 +522,7 @@ def create_category(b: CategoryIn):
         return one(cur)
 
 
-@app.put("/admin/categories/{cid}", dependencies=[Depends(require_admin)])
+@app.put("/admin/categories/{cid}", dependencies=[Depends(require_admin_any)])
 def update_category(cid: str, b: CategoryIn):
     with db() as c, c.cursor() as cur:
         cur.execute(
@@ -536,7 +536,7 @@ def update_category(cid: str, b: CategoryIn):
         return r
 
 
-@app.delete("/admin/categories/{cid}", dependencies=[Depends(require_admin)])
+@app.delete("/admin/categories/{cid}", dependencies=[Depends(require_admin_any)])
 def delete_category(cid: str):
     with db() as c, c.cursor() as cur:
         cur.execute("UPDATE categories SET is_active=false WHERE id=%s", (cid,))
