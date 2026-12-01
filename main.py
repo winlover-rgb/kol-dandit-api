@@ -1272,7 +1272,7 @@ def create_announcement(b: AnnouncementIn):
         return one(cur)
 
 
-@app.put("/admin/announcements/{aid}", dependencies=[Depends(require_admin)])
+@app.put("/admin/announcements/{aid}", dependencies=[Depends(require_admin_any)])
 def update_announcement(aid: str, b: AnnouncementIn):
     with db() as c, c.cursor() as cur:
         cur.execute(
@@ -1287,7 +1287,7 @@ def update_announcement(aid: str, b: AnnouncementIn):
         return r
 
 
-@app.delete("/admin/announcements/{aid}", dependencies=[Depends(require_admin)])
+@app.delete("/admin/announcements/{aid}", dependencies=[Depends(require_admin_any)])
 def delete_announcement(aid: str):
     with db() as c, c.cursor() as cur:
         cur.execute("UPDATE announcements SET is_active=false WHERE id=%s",
